@@ -1,0 +1,34 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "frame.glsl"
+#include "camera_post.glsl"
+float gfTrimmedLog(bool planet,out float total){
+    float h[64];total=0;
+    for(int i=0;i<64;i++){h[i]=float(planet?cameraState.planetBins[i]:cameraState.bins[i]);total+=h[i];}
+    float remove=total*0.02;
+    for(int i=0;i<64;i++){float r=min(h[i],remove);h[i]-=r;remove-=r;}
+    remove=total*0.02;
+    for(int i=63;i>=0;i--){float r=min(h[i],remove);h[i]-=r;remove-=r;}
+    vec2 range=gfMeterRange();float weighted=0,retained=0;
+    for(int i=0;i<64;i++){weighted+=h[i]*mix(range.x,range.y,(float(i)+0.5)/64.0);retained+=h[i];}
+    return retained>0.0?weighted/retained:0.5*(range.x+range.y);
+}
+void main(){
+    if(gl_LocalInvocationIndex!=0u)return;
+    if((pc.quality.x&CAM_AUTO)==0){cameraState.initialized=0u;cameraState.activeLog=0.0;return;}
+    float total=0.0;
+    float target=gfTrimmedLog(false,total);
+    // Optional space-metering mode. Keep the original full-screen histogram
+    // near/inside the atmosphere, or when the planet is not in the frame.
+    if((pc.quality.x&CAM_PLANET)!=0 && length(pc.eye.xyz)>6471.0){
+        float planetTotal=0;float planet=gfTrimmedLog(true,planetTotal);
+        float weight=smoothstep(0.01,0.10,planetTotal/max(total,1.0));
+        target=mix(target,planet,weight);
+    }
+    if(cameraState.initialized==0u || isnan(cameraState.pendingLog) || uintBitsToFloat(uint(pc.quality.z))>=1.0){
+        cameraState.activeLog=target;cameraState.pendingLog=target;cameraState.initialized=1u;
+    }else{
+        cameraState.activeLog=cameraState.pendingLog;
+        cameraState.pendingLog=mix(cameraState.pendingLog,target,clamp(uintBitsToFloat(uint(pc.quality.z)),0.0,1.0));
+    }
+}

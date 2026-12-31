@@ -1,0 +1,61 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "frame.glsl"
+#include "camera_post.glsl"
+#include "lens_glow.glsl"
+#include "tone_mapping.glsl"
+
+// Grafun 26.4.1 digital camera response. The linear segment meets the
+// exponential shoulder with slope 1. At knee=1 this is a hard clip.
+vec3 cameraKnee(vec3 hdr,float knee,bool channels) {
+    float span=1.0-knee;
+    if(channels) {
+        vec3 excess=max(hdr-knee,vec3(0.0));
+        return min(hdr,vec3(knee))+span*(1.0-exp(-excess/max(span,1e-6)));
+    }
+    float peak=max(hdr.x,max(hdr.y,hdr.z));
+    if(peak<=knee) return hdr;
+    float compressed=knee+span*(1.0-exp(-(peak-knee)/max(span,1e-6)));
+    return hdr*(compressed/peak);
+}
+// Original Grafun final output dither. Stable screen-space PCG.
+uint gfOutputDitherHash(uint value)
+{
+    value = value * 747796405u + 2891336453u;
+    uint word = ((value >> ((value >> 28u) + 4u)) ^ value) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+float gfOutputDitherNoise(ivec2 pixel, uint channel)
+{
+    uint seed = uint(pixel.x) * 0x9e3779b9u
+              ^ uint(pixel.y) * 0x85ebca6bu
+              ^ channel * 0xc2b2ae35u;
+    return float(gfOutputDitherHash(seed) >> 8u) * (1.0 / 16777216.0) - 0.5;
+}
+void main() {
+    ivec2 p=ivec2(gl_GlobalInvocationID.xy);
+    if(any(greaterThanEqual(p,imageSize(hdrImage)))) return;
+    vec3 hdr=max(imageLoad(hdrImage,p).rgb,vec3(0));
+    if((pc.quality.x&CAM_BLOOM)!=0)hdr=mix(hdr,gfBloomTent(bloomUpTexture,(vec2(p)+0.5)*0.5,0),clamp(pc.display.w,0.0,1.0));
+    hdr=(hdr+gfCameraHalo((vec2(p)+0.5)/vec2(imageSize(hdrImage))))*gfExposure();
+    int mode=(pc.quality.x>>5)&7;
+    vec3 color;
+    if(mode==0) color=gfCameraFilmic(hdr);
+    else if(mode==1) color=gfACESFitted(hdr);
+    else if(mode==2) color=gfAgXFitted(hdr);
+    else if(mode==3) color=hdr;
+    else color=cameraKnee(hdr,clamp(pc.display.y,0.0,1.0),pc.display.z>0.5);
+    color=max(color,vec3(0));
+    // Grafun: standard SDR views use IEC sRGB; HDR preview/knee use gamma 2.2.
+    vec3 encoded=mode<=2
+        ? mix(1.055*pow(color,vec3(1.0/2.4))-0.055,12.92*color,lessThanEqual(color,vec3(0.0031308)))
+        : pow(color,vec3(1.0/2.2));
+    // Add one quantization step of zero-mean noise in encoded space, after the
+    // view transform and before the RGBA8 store. Never dither linear HDR.
+    ivec2 ditherPixel=ivec2(p.x,imageSize(hdrImage).y-1-p.y);
+    vec3 dither=vec3(gfOutputDitherNoise(ditherPixel,0u),
+                     gfOutputDitherNoise(ditherPixel,1u),
+                     gfOutputDitherNoise(ditherPixel,2u));
+    imageStore(displayImage,p,vec4(clamp(encoded+dither/255.0,0.0,1.0),1.0));
+}

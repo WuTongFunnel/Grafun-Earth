@@ -1,0 +1,2 @@
+Source: GeoNames global gazetteer, downloaded 2027-01-01, https://www.geonames.org/export/ and https://download.geonames.org/export/dump/allCountries.zip. CC BY 4.0: https://creativecommons.org/licenses/by/4.0/. Transformed by filtering populated places, selecting a localized or ASCII label, assigning display tiers, and indexing 1-degree tiles. Coverage and administrative levels vary by country.
+GFP2 includes English/ASCII name when different from the localized name, using GeoNames ASCII name as a transliteration when an English exonym is not available.

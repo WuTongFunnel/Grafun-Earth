@@ -1,0 +1,6 @@
+Day map: original Grafun Earth.png, RGB unchanged. Alpha: NASA Earth Observatory Black Marble 2016 grayscale, NASA/NOAA Suomi NPP VIIRS, 13500x6750 source resampled to Grafun 8192x4096 coordinate layout. This is a visual intensity map, not calibrated radiance or live data.
+https://science.nasa.gov/earth/earth-observatory/earth-at-night/maps/
+https://assets.science.nasa.gov/content/dam/science/esd/eo/images/imagerecords/144000/144897/BlackMarble_2016_3km_gray.jpg
+City labels: Natural Earth 1:50m populated places, public domain. NAME_ZH when present, NAME otherwise.
+https://www.naturalearthdata.com/downloads/10m-cultural-vectors/10m-populated-places/
+https://github.com/nvkelso/natural-earth-vector/blob/master/geojson/ne_50m_populated_places.geojson

@@ -1,0 +1,41 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define REALTIME
+#include "common.glsl"
+#include "realtime.glsl"
+#include "camera_post.glsl"
+vec3 gfLensTransferRay(vec3 ro,vec3 dir) {
+    if(sphereRoots(ro,dir,R).x>0.0)return vec3(0);
+    vec3 t=vec3(1.0);vec2 air=sphereRoots(ro,dir,ATM);
+    if(air.y>0.0){
+        vec3 start=ro+max(0.0,air.x)*dir;
+        float r=length(start);
+        t=rtSolarTransmission(clamp(dot(start,dir)/r,-1.0,1.0),clamp((r-R)/(ATM-R),0.0,1.0));
+    }
+    if((pc.quality.x&256)!=0)return t;
+    vec2 hits=sphereRoots(ro,dir,R+GF_CLOUD_SHEET_HEIGHT_KM);
+    for(int i=0;i<2;i++)if(hits[i]>0.0 && (i==0 || abs(hits.y-hits.x)>0.001)){
+        vec3 n=normalize(ro+dir*hits[i]);
+        vec2 uv=gfCloudUV(n);
+        t*=1.0-GF_CLOUD_SHEET_OPACITY*textureLod(cloudMap,uv,0).r;
+    }
+    return t;
+}
+vec3 gfLensDiscTransfer(vec3 ro,vec3 dir,float radius) {
+    vec3 axis=abs(dir.y)<0.95?vec3(0,1,0):vec3(1,0,0);
+    vec3 x=normalize(cross(dir,axis)),y=cross(dir,x);
+    vec3 t=gfLensTransferRay(ro,dir);
+    for(int i=0;i<8;i++){
+        float a=float(i)*PI/4.0;
+        t+=gfLensTransferRay(ro,normalize(dir+radius*0.75*(cos(a)*x+sin(a)*y)));
+    }
+    return t/9.0;
+}
+void main(){
+    if(gl_LocalInvocationIndex!=0u)return;
+    cameraState.sunLens=vec4(0);cameraState.moonLens=vec4(0);
+    if((pc.quality.x&CAM_HALO)==0)return;
+    float sunFront=smoothstep(-0.05,0.05,dot(pc.forward.xyz,sunDir));
+    if(sunFront>0.0)cameraState.sunLens=vec4(SUN_POWER*sunFront*gfLensDiscTransfer(pc.eye.xyz,sunDir,SUN_ANGLE),1);
+    if(moonIrradiance>0.0 && dot(pc.forward.xyz,moonDir)>0.0)cameraState.moonLens=vec4(SUN_POWER*moonIrradiance*gfLensDiscTransfer(pc.eye.xyz,moonDir,0.00452),1);
+}

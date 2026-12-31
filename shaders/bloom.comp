@@ -1,0 +1,34 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "frame.glsl"
+#include "camera_post.glsl"
+vec3 downTap(vec2 p,int level) {
+    if(level==0) {
+        vec2 size=vec2(imageSize(hdrImage));
+        return max(textureLod(hdrTexture,clamp(p,vec2(0.5),size-0.5)/size,0).rgb,vec3(0));
+    }
+    return gfBloomAtlasTap(bloomDownTexture,p,level-1);
+}
+void main(){
+    int level=pc.quality.y&7;bool up=(pc.quality.y&8)!=0;
+    ivec2 p=ivec2(gl_GlobalInvocationID.xy), extent=gfBloomExtent(level);
+    if(any(greaterThanEqual(p,extent)))return;
+    ivec2 dest=p+ivec2(0,gfBloomOffset(level));vec3 color;
+    if(!up) {
+        // Grafun's 13 taps, weights 4,2,4,1, normalized by 32.
+        vec2 s=(vec2(p)+0.5)*2.0;
+        color=4.0*downTap(s,level);
+        for(int i=-1;i<=1;i+=2){
+            color+=2.0*downTap(s+vec2(i*2,0),level)+2.0*downTap(s+vec2(0,i*2),level);
+            for(int j=-1;j<=1;j+=2){
+                vec2 d=vec2(i,j);color+=4.0*downTap(s+d,level)+downTap(s+2.0*d,level);
+            }
+        }
+        imageStore(bloomDownImage,dest,vec4(color/32.0,1));
+    }else{
+        vec3 detail=imageLoad(bloomDownImage,dest).rgb;
+        color=level==5?detail:mix(detail,gfBloomTent(bloomUpTexture,(vec2(p)+0.5)*0.5,level+1),
+            clamp(uintBitsToFloat(uint(pc.quality.w)),0.0,1.0));
+        imageStore(bloomUpImage,dest,vec4(color,1));
+    }
+}

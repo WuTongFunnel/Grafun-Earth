@@ -1,0 +1,12 @@
+build/
+bin/
+publish/
+assets/*.bin
+assets/*.png
+assets/*.tif
+web-mobile/assets/*.bin
+web-mobile/assets/*.png
+*.log
+*.pid
+*.user
+.vs/

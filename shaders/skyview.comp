@@ -1,0 +1,97 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define REALTIME
+#include "common.glsl"
+#include "realtime.glsl"
+layout(binding=8, rgba32f) uniform image2D viewScatterImage;
+layout(binding=9, rgba32f) uniform writeonly image2D viewTransImage;
+// Each atlas texel must be valid over its bilinear reconstruction support,
+// not only at its own ray. Bound the angular variation by one full texel
+// in each axis of the nonlinear parameterization. Both halves of the
+// sun-relative folded azimuth map can sample the same texel.
+bool gfFrustumMaySample(vec3 ray,float angularMargin){
+    float h=pc.eye.w*float(imageSize(hdrImage).x)/float(imageSize(hdrImage).y);
+    float v=pc.eye.w;
+    float delta=2.0*sin(0.5*min(angularMargin,PI));
+    float z=dot(ray,pc.forward.xyz);
+    if(z < -delta)return false;
+    if(abs(dot(ray,pc.right.xyz))-h*z > delta*sqrt(1.0+h*h))return false;
+    if(abs(dot(ray,pc.up.xyz))-v*z > delta*sqrt(1.0+v*v))return false;
+    return true;
+}
+bool gfSkyTexelRequired(ivec2 p,vec3 ro,vec3 rd,bool city,bool ground){
+    if(pc.forward.w<0.0)return true; // full LUT A/B mode
+    if(isOrtho()){
+        vec3 offset=ro-pc.eye.xyz;
+        float range=ground?R:ATM-R;
+        float margin=2.0*range/float(VIEW_HALF-1)+ATM*(city?2.0*PI:4.0)/float(VIEW_W-1)+0.01;
+        float hh=-pc.eye.w,hw=hh*float(imageSize(hdrImage).x)/float(imageSize(hdrImage).y);
+        if(abs(dot(offset,pc.right.xyz))<=hw+margin&&abs(dot(offset,pc.up.xyz))<=hh+margin)return true;
+        if(!city){vec3 up,tangent,side;rtViewBasis(up,tangent,side);offset-=2.0*dot(offset,side)*side;
+            return abs(dot(offset,pc.right.xyz))<=hw+margin&&abs(dot(offset,pc.up.xyz))<=hh+margin;}
+        return false;
+    }
+    vec2 lim=rtViewLimits();
+    float range=ground?lim.x:lim.y-lim.x;
+    float margin=2.0*range/float(VIEW_HALF-1)+(city?2.0*PI:4.0)/float(VIEW_W-1)+0.001;
+    if(gfFrustumMaySample(rd,margin))return true;
+    if(!city){
+        vec3 up,tangent,side;rtViewBasis(up,tangent,side);
+        return gfFrustumMaySample(rd-2.0*dot(rd,side)*side,margin);
+    }
+    return false;
+}
+void main() {
+    ivec2 p=ivec2(gl_GlobalInvocationID.xy);
+    if(any(greaterThanEqual(p,imageSize(viewScatterImage))))return;
+    float epoch=abs(pc.forward.w);
+    // Two added bands store the asymmetric city atmosphere. No work is
+    // dispatched to these bands when the player disables city scattering.
+    if(p.y>=3*VIEW_HALF){
+        if((pc.quality.x&1)==0)return;
+        ivec2 local=p-ivec2(0,3*VIEW_HALF);
+        vec3 ro=rtLUTOrigin(local,true),rd=rtCityLUTRay(local);
+        if(!gfSkyTexelRequired(p,ro,rd,true,local.y<VIEW_HALF))return;
+        if(imageLoad(viewScatterImage,p).a==epoch)return;
+        vec2 air=sphereRoots(ro,rd,ATM);
+        float start=max(air.x,0.0),stop=air.y;
+        if(local.y<VIEW_HALF){
+            float ground=sphereRoots(ro,rd,R).x;
+            if(ground<0.0)ground=max(-dot(ro,rd),0.0);
+            stop=min(stop,ground);
+        }
+        vec3 S=vec3(0.0);
+        if(stop>start)S=rtCityTransport(ro+rd*start,rd,stop-start,rtSteps);
+        imageStore(viewScatterImage,p,vec4(S,epoch));
+        imageStore(viewTransImage,p,vec4(1.0));
+        return;
+    }
+    bool ocean=p.y>=2*VIEW_HALF;
+    ivec2 mapped=ocean?p-ivec2(0,2*VIEW_HALF):p;
+    vec3 ro=rtLUTOrigin(mapped,false), rd=rtLUTRay(mapped);
+    if(!gfSkyTexelRequired(p,ro,rd,false,mapped.y<VIEW_HALF))return;
+    if(imageLoad(viewScatterImage,p).a==epoch)return;
+    if(ocean) {
+        float ground=sphereRoots(ro,rd,R).x;
+        if(ground<0.0)ground=max(-dot(ro,rd),0.0);
+        vec3 n=normalize(ro+ground*rd);
+        vec3 reflected=normalize(reflect(rd,n));
+        vec3 origin=n*(R+0.001);
+        float t=max(0.0,sphereRoots(origin,reflected,ATM).y);
+        vec3 T;vec3 S=rtTransport(origin,reflected,t,rtSteps,T);
+        imageStore(viewScatterImage,p,vec4(S,epoch));
+        imageStore(viewTransImage,p,vec4(T,1));
+        return;
+    }
+    vec2 air=sphereRoots(ro,rd,ATM);
+    float start=max(air.x,0.0), stop=air.y;
+    if(p.y<VIEW_HALF) {
+        float ground=sphereRoots(ro,rd,R).x;
+        if(ground<0.0)ground=max(-dot(ro,rd),0.0);
+        stop=min(stop,ground);
+    }
+    vec3 T=vec3(1.0), S=vec3(0.0);
+    if(stop>start)S=rtTransport(ro+start*rd,rd,stop-start,rtSteps,T);
+    imageStore(viewScatterImage,p,vec4(S,epoch));
+    imageStore(viewTransImage,p,vec4(T,1));
+}

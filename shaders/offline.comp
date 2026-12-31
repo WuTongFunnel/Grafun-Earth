@@ -1,0 +1,23 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define REALTIME
+#define OFFLINE
+#include "common.glsl"
+#include "offline.glsl"
+
+void main() {
+    ivec2 p=ivec2(gl_GlobalInvocationID.xy)+ivec2(int(pc.pass.y&65535u),int(pc.pass.y>>16u));
+    if(any(greaterThanEqual(p,imageSize(hdrImage)))) return;
+    uint seed=uint(p.y*imageSize(hdrImage).x+p.x)+pc.pass.x*0x9e3779b9u;
+    random01(seed);
+    float x=random01(seed),y=random01(seed);
+    vec3 sampleL=offlineRadiance(cameraOrigin(p,vec2(x,y)),cameraRay(p,vec2(x,y)),seed);
+    if(any(isnan(sampleL))||any(isinf(sampleL))) sampleL=vec3(0);
+    vec3 mean=sampleL;
+    if(pc.pass.x!=0u) {
+        vec3 old=imageLoad(hdrImage,p).rgb;
+        mean=old+(sampleL-old)/float(pc.pass.x+1u);
+    }
+    float planet=sphereRoots(cameraOrigin(p,vec2(0.5)),cameraRay(p,vec2(0.5)),R).x>=0.0?1.0:0.0;
+    imageStore(hdrImage,p,vec4(max(mean,vec3(0.0)),planet));
+}

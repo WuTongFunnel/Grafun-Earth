@@ -1,0 +1,1 @@
+Download the complete Source ZIP from Releases and extract its vendor/ directory here. Upstream licenses retained alongside.

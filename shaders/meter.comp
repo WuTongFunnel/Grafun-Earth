@@ -1,0 +1,29 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "frame.glsl"
+#include "camera_post.glsl"
+shared uint groups[64], planets[64];
+void main() {
+    uint lane=gl_LocalInvocationIndex;
+    groups[lane]=0u;planets[lane]=0u;barrier();
+    ivec2 size=imageSize(hdrImage), tile=ivec2(gl_GlobalInvocationID.xy);
+    ivec2 base=tile*2;
+    if(all(lessThan(base,size))) {
+        ivec2 extent=min(ivec2(2),size-base);
+        int pattern=(tile.x&1)|((tile.y&1)<<1);
+        int phase=(pc.quality.y+pattern)&3;
+        ivec2 pos=base+min(ivec2(phase&1,(phase>>1)&1),extent-1);
+        vec4 sampleValue=imageLoad(hdrImage,pos);
+        vec3 rgb=max(sampleValue.rgb,vec3(0));
+        float Y=dot(rgb,vec3(0.2126,0.7152,0.0722));
+        vec2 range=gfMeterRange();
+        float l=log2(max(Y,1e-20));
+        if(isnan(l))l=range.x;
+        uint bin=uint(clamp(int((clamp(l,range.x,range.y)-range.x)*64.0/(range.y-range.x)),0,63));
+        uint weight=uint(extent.x*extent.y);
+        atomicAdd(groups[bin],weight);
+        if(sampleValue.a>0.5)atomicAdd(planets[bin],weight);
+    }
+    barrier();if(groups[lane]!=0u)atomicAdd(cameraState.bins[lane],groups[lane]);
+    if(planets[lane]!=0u)atomicAdd(cameraState.planetBins[lane],planets[lane]);
+}
