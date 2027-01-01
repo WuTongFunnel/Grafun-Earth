@@ -35,7 +35,16 @@ void main(){
     if(gl_LocalInvocationIndex!=0u)return;
     cameraState.sunLens=vec4(0);cameraState.moonLens=vec4(0);
     if((pc.quality.x&CAM_HALO)==0)return;
-    float sunFront=smoothstep(-0.05,0.05,dot(pc.forward.xyz,sunDir));
+    float sunFront=dot(pc.forward.xyz,sunDir)>0.0?1.0:0.0;
     if(sunFront>0.0)cameraState.sunLens=vec4(SUN_POWER*sunFront*gfLensDiscTransfer(pc.eye.xyz,sunDir,SUN_ANGLE),1);
-    if(moonIrradiance>0.0 && dot(pc.forward.xyz,moonDir)>0.0)cameraState.moonLens=vec4(SUN_POWER*moonIrradiance*gfLensDiscTransfer(pc.eye.xyz,moonDir,0.00452),1);
+    vec3 offset=gfEnv.lunarCenter.xyz-pc.eye.xyz;
+    float dist=length(offset),r=gfEnv.lunarCenter.w;
+    if(dist>r){
+        vec3 viewDir=offset/dist;
+        float a=acos(clamp(dot(-viewDir,sunDir),-1.0,1.0));
+        float phase=(sin(a)+(PI-a)*cos(a))/PI;
+        float irradiance=2.45e-6*max(0.0,phase)*pow(384400.0/dist,2.0);
+        if(irradiance>0.0&&dot(pc.forward.xyz,viewDir)>0.0)
+            cameraState.moonLens=vec4(SUN_POWER*irradiance*gfLensDiscTransfer(pc.eye.xyz,viewDir,asin(clamp(r/dist,0.0,1.0))),1);
+    }
 }

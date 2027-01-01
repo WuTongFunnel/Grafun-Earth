@@ -14,6 +14,7 @@ struct Frame {
     glm::uvec4 pass;
     glm::vec4 skyRotation;
     glm::vec4 environment{};
+    glm::vec4 lunarCenter{}; // Earth-fixed kilometres; physical moon radius in w
 };
 static constexpr uint32_t FRAME_PUSH_BYTES=128;
 static_assert(offsetof(Frame,environment)==FRAME_PUSH_BYTES);
@@ -43,7 +44,7 @@ class Renderer {
     VkPipeline pipelines[9]{};
     VkSampler wrap{}, clamp{};
     std::array<Image,8> textures{};
-    Image liveCloud{};
+    Image liveCloud{},moonHeight{};
     bool liveCloudSelected=false;
     Image hdr{}, sdr{}, viewScatter{}, viewTrans{}, bloomDown{}, bloomUp{}, reference{}, cityCloud{};
     bool cityCloudValid=false;
@@ -111,7 +112,7 @@ public:
     bool target(uint32_t w,uint32_t h);
     uint64_t textureId() const { return reinterpret_cast<uint64_t>(preview); }
     // Set refresh=false to update the display curve on cached scene radiance.
-    void render(const Frame& f,glm::vec4 display,bool refresh,const std::filesystem::path& screenshot={},const CameraOptions& options={},bool offline=false,bool present=true);
+    void render(const Frame& f,glm::vec4 display,bool refresh,const std::filesystem::path& screenshot={},const CameraOptions& options={},bool offline=false,bool present=true,bool scene=true);
     uint32_t traceTileCount(int directions) const;
     uint32_t traceBatch(const Frame& f,uint32_t sample,int depth,int directions,int steps,int sunSamples,uint32_t cursor,double budgetMs);
     void traceSample(const Frame& f,uint32_t sample,int depth,int directions,int steps,int sunSamples);

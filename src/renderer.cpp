@@ -240,15 +240,15 @@ void Renderer::makePipeline(uint32_t i,const char* file) {
     vkDestroyShaderModule(device,module,nullptr);
 }
 void Renderer::createCompute() {
-    VkDescriptorPoolSize sizes[]={{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,7},{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,14},{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,2}};
+    VkDescriptorPoolSize sizes[]={{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,7},{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,15},{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,2}};
     auto descriptorType=[](uint32_t i){return (i==14||i==20)?VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:(i<2 || i==8 || i==9 || i==16 || i==17 || i==21)?VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;};
     VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     pool.poolSizeCount=3; pool.pPoolSizes=sizes; pool.maxSets=1;
     VK(vkCreateDescriptorPool(device,&pool,nullptr,&descPool));
-    VkDescriptorSetLayoutBinding bindings[23]{};
-    for(uint32_t i=0;i<23;++i) bindings[i]={i,descriptorType(i),1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr};
+    VkDescriptorSetLayoutBinding bindings[24]{};
+    for(uint32_t i=0;i<24;++i) bindings[i]={i,descriptorType(i),1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr};
     VkDescriptorSetLayoutCreateInfo sl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    sl.bindingCount=23; sl.pBindings=bindings;
+    sl.bindingCount=24; sl.pBindings=bindings;
     VK(vkCreateDescriptorSetLayout(device,&sl,nullptr,&setLayout));
     VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     ai.descriptorPool=descPool; ai.descriptorSetCount=1; ai.pSetLayouts=&setLayout;
@@ -271,11 +271,18 @@ void Renderer::createCompute() {
     VK(vkCreateSampler(device,&si,nullptr,&clamp));
     const char* names[]={"Earth_city.png","Milkway.png","transmittance.bin","ozone.bin","multiscattering.bin","sky_irradiance.bin","Clouds_source.tif","Moon.png"};
     for(uint32_t i=0;i<8;++i) upload(i,names[i]);
+    // Original Grafun R8 displacement data, identical UVs to the lunar atlas.
+    Pixels moonData{5760,2880,std::vector<uint8_t>(5760u*2880u)};
+    std::ifstream moonFile(base/"assets"/"moon_height_r8.bin",std::ios::binary);
+    if(!moonFile.read(reinterpret_cast<char*>(moonData.bytes.data()),moonData.bytes.size()))
+        throw std::runtime_error("Missing or invalid Grafun lunar height map");
+    uint32_t moonLevels=1;for(uint32_t w=moonData.width;w>1;w>>=1)++moonLevels;
+    moonHeight=uploadPixels(moonData,VK_FORMAT_R8_UNORM,moonLevels);
     viewScatter=makeImage(skyWidth,skyRows*5,VK_FORMAT_R32G32B32A32_SFLOAT,VK_IMAGE_USAGE_STORAGE_BIT|VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT);
     viewTrans=makeImage(skyWidth,skyRows*5,VK_FORMAT_R32G32B32A32_SFLOAT,VK_IMAGE_USAGE_STORAGE_BIT|VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT);
     cityCloud=makeImage(2048,1024,VK_FORMAT_R32G32B32A32_SFLOAT,VK_IMAGE_USAGE_STORAGE_BIT|VK_IMAGE_USAGE_SAMPLED_BIT);
     cameraState=staging(560,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT);
-    environmentState=staging(16,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    environmentState=staging(32,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     begin();transition(viewScatter.handle,undef,general);transition(viewTrans.handle,undef,general);transition(cityCloud.handle,undef,general);
     VkClearColorValue zero{};VkImageSubresourceRange rangeClear{color,0,1,0,1};
     vkCmdClearColorImage(cmd,viewScatter.handle,general,&zero,1,&rangeClear);
@@ -307,7 +314,7 @@ bool Renderer::target(uint32_t w,uint32_t h) {
     transition(hdr.handle,undef,general);
     transition(sdr.handle,undef,general);transition(bloomDown.handle,undef,general);transition(bloomUp.handle,undef,general);
     submit();
-    VkDescriptorImageInfo views[23]={{nullptr,hdr.view,general},{nullptr,sdr.view,general}};
+    VkDescriptorImageInfo views[24]={{nullptr,hdr.view,general},{nullptr,sdr.view,general}};
     views[8]={nullptr,viewScatter.view,general};views[9]={nullptr,viewTrans.view,general};
     views[10]={clamp,viewScatter.view,general};views[11]={clamp,viewTrans.view,general};
     views[12]={wrap,textures[6].view,sampled};views[13]={wrap,textures[7].view,sampled};
@@ -315,16 +322,17 @@ bool Renderer::target(uint32_t w,uint32_t h) {
     views[18]={clamp,bloomDown.view,general};views[19]={clamp,bloomUp.view,general};
     views[21]={nullptr,cityCloud.view,general};views[22]={wrap,cityCloud.view,general};
     VkDescriptorBufferInfo cameraInfo{cameraState.handle,0,560};
-    VkDescriptorBufferInfo envInfo{environmentState.handle,0,16};
-    VkWriteDescriptorSet writes[23]{};
-    for(uint32_t i=0;i<23;i++) {
+    VkDescriptorBufferInfo envInfo{environmentState.handle,0,32};
+    views[23]={wrap,moonHeight.view,sampled};
+    VkWriteDescriptorSet writes[24]{};
+    for(uint32_t i=0;i<24;i++) {
         if(i>=2 && i<8) views[i]={i<4?wrap:clamp,textures[i-2].view,sampled};
         auto& write=writes[i]; write.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         write.dstSet=desc; write.dstBinding=i; write.descriptorCount=1;
         write.descriptorType=(i==14||i==20)?VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:(i<2 || i==8 || i==9 || i==16 || i==17 || i==21)?VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         if(i==14)write.pBufferInfo=&cameraInfo;else if(i==20)write.pBufferInfo=&envInfo;else write.pImageInfo=&views[i];
     }
-    vkUpdateDescriptorSets(device,23,writes,0,nullptr);
+    vkUpdateDescriptorSets(device,24,writes,0,nullptr);
     if(ui) preview=ImGui_ImplVulkan_AddTexture(clamp,sdr.view,general);
     return true;
 }
@@ -461,7 +469,7 @@ void Renderer::traceSample(const Frame& f,uint32_t sample,int depth,int directio
     traceBatch(f,sample,depth,directions,steps,sunSamples,0,0.0);
 }
 void Renderer::updateEnvironment(const Frame& f){
-    void* p;VK(vkMapMemory(device,environmentState.mem,0,16,0,&p));std::memcpy(p,&f.environment,16);vkUnmapMemory(device,environmentState.mem);
+    void* p;VK(vkMapMemory(device,environmentState.mem,0,32,0,&p));std::memcpy(p,&f.environment,16);std::memcpy(static_cast<char*>(p)+16,&f.lunarCenter,16);vkUnmapMemory(device,environmentState.mem);
 }
 uint32_t Renderer::traceBatch(const Frame& f,uint32_t sample,int depth,int directions,int steps,int sunSamples,uint32_t cursor,double budgetMs){
     updateEnvironment(f);
@@ -500,9 +508,9 @@ uint32_t Renderer::traceBatch(const Frame& f,uint32_t sample,int depth,int direc
     }
     return cursor;
 }
-void Renderer::render(const Frame& f,glm::vec4 display,bool refresh,const fs::path& screenshot,const CameraOptions& options,bool offline,bool present) {
-    updateEnvironment(f);
-    if(!offline && (resizeSky(options.skyWidth,options.skyRows)||skyCullMode!=options.skyCull))refresh=true;
+void Renderer::render(const Frame& f,glm::vec4 display,bool refresh,const fs::path& screenshot,const CameraOptions& options,bool offline,bool present,bool scene) {
+    if(scene)updateEnvironment(f);
+    if(scene && !offline && (resizeSky(options.skyWidth,options.skyRows)||skyCullMode!=options.skyCull))refresh=true;
     uint32_t ix=0;
     if(ui && present) {
         VkResult r=vkAcquireNextImageKHR(device,chain,UINT64_MAX,available,nullptr,&ix);
@@ -512,6 +520,7 @@ void Renderer::render(const Frame& f,glm::vec4 display,bool refresh,const fs::pa
         } else if(r!=VK_SUBOPTIMAL_KHR) check(r,"vkAcquireNextImageKHR");
     }
     begin();
+    if(scene){
     vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,layout,0,1,&desc,0,nullptr);
     if(refresh && !offline) {
         if((f.quality.x&8)!=0&&!cityCloudValid){
@@ -521,7 +530,7 @@ void Renderer::render(const Frame& f,glm::vec4 display,bool refresh,const fs::pa
             transition(cityCloud.handle,general,general);
             cityCloudValid=true;
         }
-        const bool domainChanged=!skyValid||glm::vec3(skyFrame.eye)!=glm::vec3(f.eye)||glm::vec3(skyFrame.sun)!=glm::vec3(f.sun)||skyFrame.quality!=f.quality||skyFrame.pass!=f.pass||(skyFrame.eye.w<0.0f)!=(f.eye.w<0.0f);
+        const bool domainChanged=!skyValid||glm::vec3(skyFrame.eye)!=glm::vec3(f.eye)||glm::vec3(skyFrame.sun)!=glm::vec3(f.sun)||skyFrame.quality!=f.quality||skyFrame.pass!=f.pass||skyFrame.lunarCenter!=f.lunarCenter||(skyFrame.eye.w<0.0f)!=(f.eye.w<0.0f);
         const float aspect=float(width)/float(height);
         const bool viewChanged=glm::vec3(skyFrame.forward)!=glm::vec3(f.forward)||glm::vec3(skyFrame.right)!=glm::vec3(f.right)||glm::vec3(skyFrame.up)!=glm::vec3(f.up)||skyFrame.eye.w!=f.eye.w||aspect!=skyAspect;
         if(domainChanged){
@@ -568,6 +577,9 @@ void Renderer::render(const Frame& f,glm::vec4 display,bool refresh,const fs::pa
     };
     auto syncCompute=[&](){memoryBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
         VK_ACCESS_SHADER_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT);};
+    if(lensEnabled && (refresh || !lensValid)){
+        dispatch(6,post,1,1);syncCompute();lensValid=true;
+    }else if(!lensEnabled)lensValid=false;
     if(options.automatic){
         memoryBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);
         vkCmdFillBuffer(cmd,cameraState.handle,0,512,0);
@@ -575,9 +587,7 @@ void Renderer::render(const Frame& f,glm::vec4 display,bool refresh,const fs::pa
         dispatch(3,post,(width+15)/16,(height+15)/16);syncCompute();
     }
     dispatch(4,post,1,1);syncCompute();
-    if(lensEnabled && (refresh || !lensValid)){
-        dispatch(6,post,1,1);syncCompute();lensValid=true;
-    }else if(!lensEnabled)lensValid=false;
+
     if(options.bloom && (refresh || !bloomValid || bloomScatter!=options.scatter)){
         Frame step=post;
         for(int level=0;level<6;level++){
@@ -594,6 +604,7 @@ void Renderer::render(const Frame& f,glm::vec4 display,bool refresh,const fs::pa
     }else if(!options.bloom)bloomValid=false;
     dispatch(1,post,(width+7)/8,(height+7)/8);
     transition(sdr.handle,general,general);
+    } // No scene compute or postprocessing for a covered wallpaper.
     if(!ui || stale || !present) { submit(); return; }
 
     auto& b=buffers[ix];
@@ -715,7 +726,7 @@ Renderer::~Renderer() {
         vkDestroyDescriptorPool(device,descPool,nullptr);
         vkDestroyDescriptorSetLayout(device,setLayout,nullptr);
         vkDestroySampler(device,wrap,nullptr); vkDestroySampler(device,clamp,nullptr);
-        release(viewScatter);release(viewTrans);release(cityCloud);release(cameraState);release(environmentState);release(wallpaperReadback);
+        release(viewScatter);release(viewTrans);release(cityCloud);release(cameraState);release(environmentState);release(moonHeight);release(wallpaperReadback);
         for(auto& t:textures) release(t);
         release(liveCloud);
         vkDestroyFence(device,fence,nullptr);

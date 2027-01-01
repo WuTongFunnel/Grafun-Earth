@@ -115,6 +115,53 @@ void flight() {
     for(int i=0;i<100;i++)c.move(0.1,0,0,0);
     checkFrame(c);
 }
+void unlimitedFlight(){
+    nav::Camera c;
+    for(int mode=1;mode<=3;++mode){
+        c.reset(0,0,99990);c.setFlightMode(mode);
+        c.look(glm::normalize(c.position()));c.speed=32.;
+        for(int i=0;i<100;i++)c.move(.1,0,1,0);
+        check(c.altitude()>nav::maxHeightKm,"flight crosses former upper limit");
+        c.setAltitude(384400.0);check(std::abs(c.altitude()-384400.)<1e-6,"lunar distance");
+        c.setAltitude(10000000.0);check(std::abs(c.altitude()-10000000.)<1e-6,"deep space");
+        c.setAltitude(std::numeric_limits<double>::infinity());check(c.altitude()==10000000.,"reject non-finite altitude");
+        c.setAltitude(.001);check(c.altitude()==nav::minHeightKm,"free flight retains ground limit");
+        c.setAltitude(384400.);c.setFlightMode(0);check(c.altitude()==nav::maxHeightKm,"map cap after flight");
+        checkFrame(c);
+    }
+}
+void cameraControls(){
+    nav::Camera c;c.setFov(1e-19);
+    check(c.fovY==nav::minFovDeg,"minimum FOV");
+    c.setFov(0.0);check(c.fovY==nav::minFovDeg,"positive FOV");
+    c.setFov(120.0);check(c.fovY==120.0,"maximum FOV");
+    c.setFov(1000.0);check(c.fovY==120.0,"FOV clamp");
+    c.setFov(90.0);c.setFlightMode(1);c.level();c.look(c.forward()+glm::normalize(c.position())*.5);
+    const auto gaze=c.forward();c.roll(.8);
+    c.horizonLock=true;c.applyHorizonLock();
+    check(glm::distance(gaze,c.forward())<1e-12,"auto horizon preserves pitch");
+    check(std::abs(glm::dot(c.right(),glm::normalize(c.position())))<1e-12,"auto horizon aligns roll");
+    c.roll(.8);check(std::abs(glm::dot(c.right(),glm::normalize(c.position())))<1e-12,"roll locked");
+    c.drag({500,400},{600,330},{1600,900});c.move(.05,1,0,0);
+    check(std::abs(glm::dot(c.right(),glm::normalize(c.position())))<1e-12,"roll stays level through drag and travel");
+    c.rectify();check(std::abs(glm::dot(c.forward(),glm::normalize(c.position())))<1e-12,"rectify horizon");
+    c.setFlightMode(0);c.roll(.4);c.rectify();checkFrame(c);
+}
+void issOrbit(){
+    const double period=86400.0/nav::issMeanMotion;
+    for(double dt:{-86400.*365.,-period,0.,period,86400.*365.}){
+        const auto pos=nav::issPosition(nav::issEpoch+dt);
+        check(glm::length(pos)-nav::radiusKm>390.&&glm::length(pos)-nav::radiusKm<450.,"ISS altitude");
+        check(std::abs(glm::degrees(std::asin(pos.y/glm::length(pos))))<=51.64,"ISS inclination");
+    }
+    auto a=nav::issPosition(nav::issEpoch),b=nav::issPosition(nav::issEpoch+period);
+    check(glm::distance(a,b)>1000.,"Earth rotates beneath the ISS");
+    nav::Camera c;c.reset();c.setFlightMode(1);c.trackPosition(a,false);c.rectify();
+    c.trackPosition(b,false);check(glm::distance(c.position(),b)<1e-8,"ISS follow position");
+    check(std::abs(glm::dot(c.forward(),glm::normalize(b)))<1e-12,"ISS local horizon");
+    auto f=c.forward();c.trackPosition(a,true);check(glm::distance(c.forward(),f)<1e-12,"ISS inertial heading retained");
+    checkFrame(c);
+}
 void inertialCamera() {
     const double t0=1710936000., t1=t0+3600.;
     const auto a=nav::skyBasis(t0), b=nav::skyBasis(t1);
@@ -204,6 +251,9 @@ int main() {
     orbit();
     orthographic();
     flight();
+    unlimitedFlight();
+    cameraControls();
+    issOrbit();
     astronomy();
     inertialCamera();
     wallpaperSurface();

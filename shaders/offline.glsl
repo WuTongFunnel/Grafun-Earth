@@ -242,10 +242,15 @@ vec3 offlineRadiance(vec3 ro, vec3 rd, inout uint rng)
         // All exits from the ray evaluation fall back to the parent.
         visit=false;nextChild[depth]=count;
             vec2 air = sphereRoots(ray.o, ray.d, ATM);
+            float cover,moonT;vec3 moon=gfMoonDisc(ray.o,ray.d,cover,moonT);
+            if(moonT>=0.0&&(air.y<=0.0||moonT<max(0.0,air.x))){
+                if(depth==0)result+=ray.weight*moon;
+                continue;
+            }
             if (air.y <= 0.0) {
-                float cover; vec3 moon=gfMoonDisc(ray.d,cover);
+                
                 vec3 outside = galaxy(ray.d)*(1.0-cover) + (depth==0?moon:vec3(0)) + airglow(ray.o, ray.d, 1e6);
-                if (depth == 0) outside += solarRadiance(ray.d);
+                if (depth == 0) outside += solarRadiance(ray.d)*(1.0-cover);
                 result += ray.weight * outside;
                 continue;
             }
@@ -276,9 +281,9 @@ vec3 offlineRadiance(vec3 ro, vec3 rd, inout uint rng)
             if (!hit) {
                 // The explicit light sample below already accounts for the
                 // solar disk at every non-camera vertex. Avoid double counting.
-                float cover;vec3 moon=gfMoonDisc(ray.d,cover);
+                
                 vec3 env = galaxy(ray.d)*(1.0-cover);
-                if (depth == 0) env += solarRadiance(ray.d)+moon;
+                if (depth == 0) env += solarRadiance(ray.d)*(1.0-cover)+moon;
                 result += through * env;
             }
             PTPath surface = PTPath(ray.o, ray.d, vec3(0));

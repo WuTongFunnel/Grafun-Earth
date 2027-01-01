@@ -1,6 +1,9 @@
 #pragma once
 
 #include <cmath>
+#include <limits>
+#include <istream>
+#include <ostream>
 #include <glm/glm.hpp>
 #include <glm/gtc/constants.hpp>
 #include <glm/gtc/quaternion.hpp>
@@ -11,7 +14,11 @@ namespace nav {
 // and +X is 90 degrees east. The globe and light never inherit camera motion.
 inline constexpr double radiusKm = 6371.0;
 inline constexpr double minHeightKm = 0.005;
-inline constexpr double maxHeightKm = 100000.0;
+inline constexpr double minFovDeg=1e-19,maxFovDeg=120.0;
+inline constexpr double maxHeightKm = 100000.0; // map view only
+// No gameplay altitude cap in flight. Reject positions beyond the numerical
+// range of the single-precision rendering calculations.
+inline const double maxRenderableDistanceKm=std::sqrt(double(std::numeric_limits<float>::max()))*0.125;
 
 inline double siderealAngle(double utcUnixSeconds) {
     // Greenwich mean sidereal time. UTC approximates UT1 for the viewer.
@@ -90,6 +97,37 @@ inline double moonIrradiance(double utc) {
     return 2.45e-6*glm::max(0.0,(sin(a)+(glm::pi<double>()-a)*c)/glm::pi<double>());
 }
 
+// ISS (NORAD 25544) CelesTrak GP mean elements, epoch 2027-01-01 09:46:59.937888 UTC.
+// https://celestrak.org/NORAD/elements/gp.php?CATNR=25544&FORMAT=JSON
+// Visual orbit model: Kepler motion + first-order J2 nodal precession.
+// It is deliberately extrapolatable, not a position-accurate historical SGP4 ephemeris.
+inline constexpr double issEpoch=1798796819.937888,issMeanMotion=15.50093012;
+struct IssElements {double epoch,meanMotion,eccentricity,inclination,node,perigee,anomaly;};
+inline IssElements issElements{issEpoch,issMeanMotion,.0006358,51.6329,38.9552,190.6818,169.4037};
+inline glm::dvec3 issOrbitPoint(double utc,double fraction){
+    constexpr double mu=398600.4418,j2=1.08262668e-3,eqRadius=6378.137;const auto elements=issElements;const double e=elements.eccentricity;
+    const double inc=glm::radians(elements.inclination),n=elements.meanMotion*glm::two_pi<double>()/86400.;
+    const double a=std::cbrt(mu/(n*n)),p=a*(1-e*e),dt=utc-elements.epoch;
+    const double nodeRate=-1.5*j2*n*std::pow(eqRadius/p,2.)*std::cos(inc);
+    const double node=glm::radians(elements.node)+std::remainder(nodeRate*dt,glm::two_pi<double>());
+    const double m=std::remainder(glm::radians(elements.anomaly)+std::remainder(n*dt,glm::two_pi<double>())+fraction*glm::two_pi<double>(),glm::two_pi<double>());
+    double E=m;for(int i=0;i<6;++i)E-=(E-e*std::sin(E)-m)/(1-e*std::cos(E));
+    const double nu=std::atan2(std::sqrt(1-e*e)*std::sin(E),std::cos(E)-e);
+    const double u=glm::radians(elements.perigee)+nu,rad=a*(1-e*std::cos(E));
+    const double x=rad*(std::cos(node)*std::cos(u)-std::sin(node)*std::sin(u)*std::cos(inc));
+    const double y=rad*(std::sin(node)*std::cos(u)+std::cos(node)*std::sin(u)*std::cos(inc));
+    const double z=rad*std::sin(u)*std::sin(inc),s=siderealAngle(utc);
+    // Equatorial inertial coordinates of date -> Earth-fixed +Y north,+Z Greenwich.
+    return {y*std::cos(s)-x*std::sin(s),z,y*std::sin(s)+x*std::cos(s)};
+}
+inline glm::dvec3 issPosition(double utc){return issOrbitPoint(utc,0.0);}
+inline glm::dmat3 localOrbitalBasis(glm::dvec3 n){
+    n=glm::normalize(n);
+    glm::dvec3 east=glm::cross(glm::dvec3(0,1,0),n);
+    if(glm::dot(east,east)<1e-16)east=glm::cross(glm::dvec3(1,0,0),n);
+    east=glm::normalize(east);
+    return glm::dmat3(east,glm::cross(n,east),n);
+}
 class Camera {
     // Local axes are right, tangent heading and geocentric zenith. Transporting
     // the whole frame avoids longitude jumps and heading flips at the poles.
@@ -117,7 +155,7 @@ class Camera {
     }
     void travel(glm::dvec3 displacement){
         if(glm::dot(displacement,displacement)==0.0)return;
-        const double inner=radiusKm+minHeightKm,outer=radiusKm+maxHeightKm;
+        const double inner=radiusKm+minHeightKm;
         // Segment/sphere test, so a fast spacecraft cannot tunnel through Earth.
         double a=glm::dot(displacement,displacement),b=glm::dot(flyPosition_,displacement);
         double c=glm::max(0.0,glm::dot(flyPosition_,flyPosition_)-inner*inner);
@@ -126,10 +164,11 @@ class Camera {
             double t=c/(-b+std::sqrt(disc));
             if(t<=1.0){flyPosition_=glm::normalize(flyPosition_+displacement*t)*inner;stop();height_=minHeightKm;return;}
         }
-        flyPosition_+=displacement;
-        double r=glm::length(flyPosition_);
-        if(r>outer){flyPosition_*=outer/r;stop();height_=maxHeightKm;}
-        else if(r<inner){flyPosition_*=inner/r;stop();height_=minHeightKm;}
+        const auto next=flyPosition_+displacement;
+        double r=glm::length(next);
+        if(!std::isfinite(r)||r>maxRenderableDistanceKm){stop();return;}
+        flyPosition_=next;
+        if(r<inner){flyPosition_*=inner/r;stop();height_=minHeightKm;}
         else height_=r-radiusKm;
     }
 
@@ -173,6 +212,9 @@ class Camera {
 
 public:
     double fovY = 48.0;  // vertical field of view in degrees
+    void setFov(double degrees){if(std::isfinite(degrees))fovY=glm::clamp(degrees,minFovDeg,maxFovDeg);}
+    bool horizonLock=false;
+    void applyHorizonLock(){if(horizonLock&&freeFlight)upright();}
     double speed = 1.0;  // free movement multiplier
     bool freeFlight = false;
     bool orthographicMap=false;
@@ -224,7 +266,7 @@ public:
         if(enabled){
             flyPosition_=position();
             flyPose_=glm::normalize(glm::quat_cast(glm::dmat3(right(),up(),-forward())));
-            freeFlight=true;
+            freeFlight=true;applyHorizonLock();
         }else{
             // Preserve the current position and camera's projected up direction
             // as the map's north-up frame, then point back at Earth's centre.
@@ -233,7 +275,7 @@ public:
             if(glm::dot(t,t)<1e-16)t=glm::dvec3(0,0,1)-n*n.z;
             t=glm::normalize(t);
             frame_=glm::normalize(glm::quat_cast(glm::dmat3(glm::cross(t,n),t,n)));
-            freeFlight=false;pitch_=-glm::half_pi<double>();
+            freeFlight=false;pitch_=-glm::half_pi<double>();height_=glm::clamp(height_,minHeightKm,maxHeightKm);
         }
         stop();
     }
@@ -264,7 +306,7 @@ public:
     // Remove roll only, preserving the viewing direction (even at the poles).
     void upright(){if(freeFlight)orient(forward(),glm::normalize(position()));}
     void roll(double angle){
-        if(angle==0.0||surfaceView_)return;
+        if(angle==0.0||surfaceView_||(freeFlight&&horizonLock))return;
         if(freeFlight)flyRotate(glm::angleAxis(angle,forward()));
         else rotate(glm::angleAxis(-angle,glm::dvec3(0,0,1)));
     }
@@ -281,9 +323,43 @@ public:
         }
     }
     void setAltitude(double km) {
-        height_=glm::clamp(km,minHeightKm,surfaceView_?surfaceMaxHeightKm:maxHeightKm);
+        if(!std::isfinite(km))return;
+        if(freeFlight){
+            if(km+radiusKm>maxRenderableDistanceKm)return;
+            height_=glm::max(km,minHeightKm);
+        }else height_=glm::clamp(km,minHeightKm,surfaceView_?surfaceMaxHeightKm:maxHeightKm);
         if(surfaceView_)surfaceHeight_=height_;
         if(freeFlight){flyPosition_=glm::normalize(flyPosition_)*(radiusKm+height_);stop();}
+    }
+    // Move the observer to the simulated satellite; retain either local or
+    // Earth-frame orientation (inertial rebasing is done by the time controller).
+    void trackPosition(glm::dvec3 target,bool inertial){
+        if(!freeFlight)setFree(true);
+        if(glm::distance(flyPosition_,target)<1e-9){stop();return;}
+        if(!inertial){
+            const auto transform=localOrbitalBasis(target)*glm::transpose(localOrbitalBasis(flyPosition_));
+            flyRotate(glm::normalize(glm::quat_cast(transform)));
+        }
+        flyPosition_=target;height_=glm::length(target)-radiusKm;stop();applyHorizonLock();
+    }
+    // Serialize only stable camera state, not retained motion/velocity.
+    void saveState(std::ostream& out)const{
+        out<<freeFlight<<" "<<surfaceView_<<" "<<orthographicMap<<" "<<horizonLock<<" "<<flightMode_<<" "<<fovY<<" "<<speed<<" "<<height_<<" "<<orthoHalfHeightKm_<<" "<<pitch_<<" "<<mapHeight_<<" "<<surfaceHeight_
+            <<" "<<frame_.w<<" "<<frame_.x<<" "<<frame_.y<<" "<<frame_.z<<" "<<flyPosition_.x<<" "<<flyPosition_.y<<" "<<flyPosition_.z<<" "<<flyPose_.w<<" "<<flyPose_.x<<" "<<flyPose_.y<<" "<<flyPose_.z;
+    }
+    bool loadState(std::istream& in){
+        Camera v=*this;
+        if(!(in>>v.freeFlight>>v.surfaceView_>>v.orthographicMap>>v.horizonLock>>v.flightMode_>>v.fovY>>v.speed>>v.height_>>v.orthoHalfHeightKm_>>v.pitch_>>v.mapHeight_>>v.surfaceHeight_>>v.frame_.w>>v.frame_.x>>v.frame_.y>>v.frame_.z>>v.flyPosition_.x>>v.flyPosition_.y>>v.flyPosition_.z>>v.flyPose_.w>>v.flyPose_.x>>v.flyPose_.y>>v.flyPose_.z))return false;
+        if(!std::isfinite(v.fovY)||!std::isfinite(v.speed)||!std::isfinite(v.height_)||!std::isfinite(v.orthoHalfHeightKm_)||!std::isfinite(v.pitch_)||!std::isfinite(v.mapHeight_)||!std::isfinite(v.surfaceHeight_))return false;
+        const double a=glm::length(v.frame_),b=glm::length(v.flyPose_);
+        if(!(a>1e-8&&a<1e8&&b>1e-8&&b<1e8)||v.freeFlight&&v.surfaceView_)return false;
+        v.frame_=glm::normalize(v.frame_);v.flyPose_=glm::normalize(v.flyPose_);
+        v.setFov(v.fovY);v.speed=glm::clamp(v.speed,.025,32.);v.flightMode_=glm::clamp(v.flightMode_,1,3);
+        v.mapHeight_=glm::clamp(v.mapHeight_,minHeightKm,maxHeightKm);v.surfaceHeight_=glm::clamp(v.surfaceHeight_,minHeightKm,surfaceMaxHeightKm);
+        v.orthoHalfHeightKm_=glm::clamp(v.orthoHalfHeightKm_,0.0,200000.0);
+        if(v.freeFlight){const double rad=glm::length(v.flyPosition_);if(!(rad>=radiusKm+minHeightKm-1e-7&&rad<=maxRenderableDistanceKm))return false;v.height_=rad-radiusKm;}
+        else{v.height_=glm::clamp(v.height_,minHeightKm,v.surfaceView_?surfaceMaxHeightKm:maxHeightKm);v.pitch_=v.surfaceView_?glm::clamp(v.pitch_,glm::radians(-89.),glm::radians(89.)):-glm::half_pi<double>();}
+        v.stop();*this=v;return true;
     }
     double altitude() const {return height_;}
     glm::dvec3 position() const {return freeFlight?flyPosition_:frame_*glm::dvec3(0,0,radiusKm+height_);}
@@ -314,7 +390,7 @@ public:
         if (freeFlight) {
             const double sensitivity = 2.0 * glm::radians(fovY);
             flyRotate(glm::angleAxis(-d.x*sensitivity,up()));
-            flyRotate(glm::angleAxis(-d.y*sensitivity,right()));
+            flyRotate(glm::angleAxis(-d.y*sensitivity,right()));applyHorizonLock();
             return;
         }
         glm::dvec3 a, b;
@@ -375,7 +451,7 @@ public:
             double mag=glm::length(airVelocity_);if(mag>v*4.0&&mag>0.0&&keys!=glm::dvec3(0))airVelocity_*=v*4.0/mag;
             velocity_=toWorld(airVelocity_);
         }
-        travel(velocity_*dt);
+        travel(velocity_*dt);applyHorizonLock();
     }
 };
 

@@ -254,7 +254,7 @@ vec3 rtSurface(vec3 n, vec3 d, float distanceKm,vec3 origin)
         vec3 p = n * R;
         // The lunar disk is also already represented in the direct GGX
         // term; keep its occultation of stars, but do not double its energy.
-        float moonCover;gfMoonDisc(reflected,moonCover);
+        float moonCover,moonDistance;gfMoonDisc(p,reflected,moonCover,moonDistance);
         vec3 outside = galaxy(reflected)*(1.0-moonCover) + airglow(p,reflected,1e6);
         vec2 uv=rtLUTCoord(d,true,origin)+vec2(0,2.0*float(VIEW_HALF)/float(VIEW_H));
         vec3 sky=textureLod(viewScatterLUT,uv,0.0).rgb
@@ -269,9 +269,12 @@ vec3 realtimeRadiance(vec3 ro, vec3 rd)
 {
     vec2 air = sphereRoots(ro, rd, ATM);
     if (air.y <= 0.0)
-        return gfMoonBackground(rd) + solarRadiance(rd) + airglow(ro, rd, 1e6);
+        return gfMoonBackground(ro,rd) + airglow(ro, rd, 1e6);
 
     float nearT = max(0.0, air.x);
+    float lunarCover,lunarT;vec3 lunar=gfMoonDisc(ro,rd,lunarCover,lunarT);
+    bool lunarFront=lunarT>=0.0&&lunarT<nearT;
+    if(lunarFront&&lunarCover>=0.99999)return lunar;
     float ground = sphereRoots(ro, rd, R).x;
     bool hit = ground >= 0.0;
     float farT = hit ? ground : air.y;
@@ -283,7 +286,7 @@ vec3 realtimeRadiance(vec3 ro, vec3 rd)
     if (hit)
         farLight = rtSurface(normalize(ro + ground * rd), rd, ground,ro);
     else
-        farLight = gfMoonBackground(rd) + solarRadiance(rd) + airglow(ro + rd * split, rd, 1e6);
+        farLight = (lunarFront?galaxy(rd)+solarRadiance(rd):lunar+(galaxy(rd)+solarRadiance(rd))*(1.0-lunarCover)) + airglow(ro + rd * split, rd, 1e6);
     if((pc.quality.x&2)==0)farLight=gfCompositeCloudSheet(farLight,ro,rd,farT);
     vec2 coord=rtLUTCoord(rd,hit,ro);
     vec3 scatter=textureLod(viewScatterLUT,coord,0.0).rgb;
@@ -291,5 +294,5 @@ vec3 realtimeRadiance(vec3 ro, vec3 rd)
     // Independent full-azimuth city scatter is already attenuated to camera.
     if((pc.quality.x&1)!=0)
         scatter+=textureLod(viewScatterLUT,rtCityLUTCoord(rd,hit,ro),0.0).rgb*max(pc.forward.w,0.0);
-    return frontGlow + scatter + T*farLight;
+    vec3 scene=frontGlow + scatter + T*farLight;return lunarFront?lunar+scene*(1.0-lunarCover):scene;
 }

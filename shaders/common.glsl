@@ -1,5 +1,5 @@
 #include "frame.glsl"
-layout(std430,binding=20) readonly buffer EnvironmentState { vec4 environment; } gfEnv;
+layout(std430,binding=20) readonly buffer EnvironmentState { vec4 environment; vec4 lunarCenter; } gfEnv;
 layout(binding=2) uniform sampler2D earthMap;
 layout(binding=3) uniform sampler2D skyMap;
 #ifdef REALTIME
@@ -11,6 +11,7 @@ layout(binding=10) uniform sampler2D viewScatterLUT;
 layout(binding=11) uniform sampler2D viewTransLUT;
 layout(binding=12) uniform sampler2D cloudMap;
 layout(binding=13) uniform sampler2D moonMap;
+layout(binding=23) uniform sampler2D moonHeightMap;
 layout(binding=22) uniform sampler2D cityCloudLUT;
 #endif
 
@@ -28,9 +29,9 @@ vec3 ptDecodeMoon(){
     float lon=(uv.x*2.0-1.0)*PI,lat=(uv.y-0.5)*PI;
     return vec3(sin(lon)*cos(lat),sin(lat),cos(lon)*cos(lat));
 }
-#define moonDir (ptDecodeMoon())
+#define moonDir (normalize(gfEnv.lunarCenter.xyz))
 #else
-#define moonDir (uintBitsToFloat(pc.pass.xyz))
+#define moonDir (normalize(gfEnv.lunarCenter.xyz))
 #endif
 #define moonIrradiance (uintBitsToFloat(pc.pass.w))
 
@@ -194,25 +195,49 @@ vec3 airglow(vec3 ro,vec3 rd,float tMax) {
 #ifdef REALTIME
 
 // Grafun's lunar phase-dependent Hapke surface response with its native atlas.
-vec3 gfMoonDisc(vec3 rd,out float cover) {
-    cover=0.0;
-    const float angular=0.00452;
-    float along=dot(rd,moonDir);
-    if(along<=0.0)return vec3(0);
-    vec3 transverse=rd-moonDir*along;
-    float separation=length(transverse);
-    float aa=0.5*pixelAngle();
-    if(separation>=angular+aa)return vec3(0);
-    cover=1.0-smoothstep(max(0.0,angular-aa),angular+aa,separation);
-    vec3 n=normalize(transverse/angular-moonDir*sqrt(max(0.0,1.0-dot(transverse,transverse)/(angular*angular))));
-    vec3 z=-moonDir;
+vec3 gfMoonDisc(vec3 ro,vec3 rd,out float cover,out float hitT) {
+    cover=0.0;hitT=-1.0;
+    vec3 center=gfEnv.lunarCenter.xyz;
+    float radius=gfEnv.lunarCenter.w;
+    vec3 rel=ro-center;
+    float along=-dot(rel,rd);
+    vec3 perp=cross(rd,cross(rel,rd));
+    float impact=length(perp);
+    bool inside=length(rel)<radius;
+    if(along<=0.0&&!inside)return vec3(0);
+    float aa=0.0;
+#ifndef OFFLINE
+    aa=max(0.5*pixelFootprint(max(along,0.001)),0.00001);
+#endif
+    if(impact>radius+aa)return vec3(0);
+    float halfChord=sqrt(max(0.0,(radius-impact)*(radius+impact)));
+    hitT=inside?along+halfChord:along-halfChord;
+    if(hitT<0.0){hitT=-1.0;return vec3(0);}
+    cover=aa>0.0?1.0-smoothstep(max(0.0,radius-aa),radius+aa,impact):1.0;
+    vec3 n=normalize(perp+(inside?1.0:-1.0)*rd*halfChord);
+    // Synchronous rotation: the prime lunar face points at Earth's center,
+    // not at the camera. A stable north-up approximation omits libration.
+    vec3 z=-normalize(center);
     vec3 x=cross(vec3(0,1,0),z);
     if(dot(x,x)<1e-8)x=cross(vec3(1,0,0),z);
     x=normalize(x);vec3 y=cross(z,x);
     vec3 local=vec3(dot(n,x),dot(n,y),dot(n,z));
-    vec2 uv=vec2(atan(local.x,local.z)/(2.0*PI)+0.5,0.5-asin(clamp(local.y,-1.0,1.0))/PI);
-    float lod=max(0.0,log2(max(float(textureSize(moonMap,0).x)*pixelAngle()/(2.0*PI*angular),0.01)));
+    float lon=longitude(local),lat=asin(clamp(local.y,-1.0,1.0));
+    vec2 uv=vec2(lon/(2.0*PI)+0.5,0.5-lat/PI);
+    float lod=max(0.0,log2(max(float(textureSize(moonMap,0).x)*pixelFootprint(max(hitT,0.001))/(2.0*PI*radius),0.01)));
     vec3 albedo=textureLod(moonMap,uv,lod).rgb*0.27+0.08;
+    // Use the original Grafun displacement-map derivatives to perturb the
+    // sphere normal, with distance-adaptive mip filtering to avoid aliasing.
+    float hlod=clamp(lod,0.0,float(textureQueryLevels(moonHeightMap)-1));
+    vec2 eps=exp2(hlod)/vec2(textureSize(moonHeightMap,0));
+    float h0=textureLod(moonHeightMap,uv,hlod).r/radius;
+    float hu=(textureLod(moonHeightMap,uv+vec2(eps.x,0),hlod).r/radius-h0)/eps.x;
+    float hv=(textureLod(moonHeightMap,uv+vec2(0,eps.y),hlod).r/radius-h0)/eps.y;
+    float cl=cos(lat),sl=sin(lat),co=cos(lon),si=sin(lon);
+    vec3 du=(1.0+h0)*vec3(cl*co,0,-cl*si)*(2.0*PI)+hu*local;
+    vec3 dv=(1.0+h0)*vec3(sl*si,-cl,sl*co)*PI+hv*local;
+    vec3 bump=cross(dv,du);
+    if(dot(bump,bump)>1e-12){bump=normalize(bump);n=normalize(x*bump.x+y*bump.y+z*bump.z);}
     float nl=max(dot(n,sunDir),0.0),nv=max(dot(n,-rd),0.0);
     float c=clamp(dot(sunDir,-rd),-1.0,1.0);
     float phase=acos(c);float B=0.8/(1.0+sin(phase*0.5)/(0.015*max(cos(phase*0.5),1e-6)));
@@ -220,8 +245,7 @@ vec3 gfMoonDisc(vec3 rd,out float cover) {
     float t=1+g*g-2*g*c;float P=(1-g*g)/(t*sqrt(t));
     return cover*SUN_POWER*albedo*(nl/max(nl+nv,1e-6))*(P+B)/(4.0*PI);
 }
-vec3 gfMoonBackground(vec3 rd){float cover;vec3 moon=gfMoonDisc(rd,cover);return galaxy(rd)*(1.0-cover)+moon;}
-
+vec3 gfMoonBackground(vec3 ro,vec3 rd){float cover,dist;vec3 moon=gfMoonDisc(ro,rd,cover,dist);return (galaxy(rd)+solarRadiance(rd))*(1.0-cover)+moon;}
 #endif
 vec3 cameraOrigin(ivec2 coord,vec2 offset){
     if(!isOrtho())return pc.eye.xyz;

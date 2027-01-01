@@ -2,6 +2,7 @@
 #include "navigation.hpp"
 #include "places.hpp"
 #include "live_clouds.hpp"
+#include "iss_orbit.hpp"
 #include <windows.h>
 #include <GLFW/glfw3.h>
 #define GLFW_EXPOSE_NATIVE_WIN32
@@ -30,6 +31,8 @@
 #include <unordered_map>
 #include <cctype>
 #include <cfloat>
+#include <type_traits>
+#include <string_view>
 
 namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
@@ -98,9 +101,9 @@ static bool launchRestart(const fs::path& base,bool wallpaper){
 }
 struct Settings {
     double utc = nowUTC();
-    bool live = false, animate = false, disk = true, channelKnee = true;
-    bool inertialCamera = false;
-    float timeSpeed = 600.0f, exposure = 0.50f, knee = 0.75f, manualEV=1.4f;
+    bool live = false, animate = true, disk = true, channelKnee = true;
+    bool inertialCamera = false,showISS=false,showISSOrbit=false,followISS=false,issRefreshRequested=false,issFetching=false;std::string issStatus;
+    float timeSpeed = 1.0f, exposure = 0.50f, knee = 0.75f, manualEV=1.4f;
     CameraOptions camera;
     float bloomIntensity=0.04f;
     float cityLight=1.0f;
@@ -179,6 +182,19 @@ static std::string mapCityTimeSuffix(const CityLabel& c,bool withTime,double ren
     if(withTime){const auto t=cityClockTime(static_cast<std::time_t>(renderUtc),c.timeZone);if(t.valid){char hhmm[12]{};std::snprintf(hhmm,sizeof(hhmm)," %02d:%02d",t.tm.tm_hour,t.tm.tm_min);return hhmm;}}
     return {};
 }
+static void goToISS(nav::Camera& camera,double utc){
+    const auto p=nav::issPosition(utc),radial=glm::normalize(p);
+    camera.reset(glm::degrees(std::atan2(radial.x,radial.z)),glm::degrees(std::asin(radial.y)),glm::length(p)-nav::radiusKm);
+    camera.setFlightMode(1);camera.trackPosition(p,false);
+}
+static void goToMoon(nav::Camera& camera,double utc,double h){
+    const auto center=nav::moonPosition(utc),n=glm::normalize(center);
+    const auto position=center-n*(1737.4+std::max(h,0.005));
+    const auto radial=glm::normalize(position);
+    camera.reset(glm::degrees(std::atan2(radial.x,radial.z)),glm::degrees(std::asin(radial.y)),1000.0);
+    camera.setFlightMode(1);camera.setAltitude(glm::length(position)-nav::radiusKm);
+    camera.look(center-camera.position());
+}
 static Frame frameOf(const nav::Camera& camera,const Settings& s) {
     Frame f{};
     f.eye=glm::vec4(glm::vec3(camera.position()),float(camera.orthographic()?-camera.orthoHalfHeight():std::tan(glm::radians(camera.fovY)*0.5)));
@@ -187,7 +203,11 @@ static Frame frameOf(const nav::Camera& camera,const Settings& s) {
     f.up=glm::vec4(glm::vec3(camera.up()),s.glow);
     f.sun=glm::vec4(glm::vec3(nav::sunDirection(s.utc)),s.alpha);
     f.quality=glm::ivec4((s.cityScatter?1:0)|(s.clouds?0:2)|(s.cityScatter&&s.cityMultiScatter?4:0)|(s.clouds&&s.cityCloudLighting?8:0),(s.cityScatter?s.cityDirections:0),s.steps,s.disk?s.sunSamples:0);
-    auto lunar=glm::vec4(glm::vec3(glm::normalize(nav::moonPosition(s.utc)-camera.position())),float(nav::moonIrradiance(s.utc)));
+    const auto center=nav::moonPosition(s.utc);
+    f.lunarCenter=glm::vec4(glm::vec3(center),1737.4f);
+    const auto offset=center-camera.position();
+    const auto moonView=glm::dot(offset,offset)>1e-12?glm::normalize(offset):glm::normalize(center);
+    auto lunar=glm::vec4(glm::vec3(moonView),float(nav::moonIrradiance(s.utc)));
     std::memcpy(&f.pass,&lunar,sizeof(lunar));
     auto q=glm::normalize(glm::quat_cast(nav::skyBasis(s.utc)));
     f.skyRotation=glm::vec4(float(q.x),float(q.y),float(q.z),float(q.w));
@@ -246,22 +266,31 @@ static void timePanel(Settings& s,nav::Camera& camera) {
 }
 static void cameraPanel(nav::Camera& c,Settings& s,bool fullscreen,bool& changeFullscreen,bool& startWallpaper,bool wallpaperActive,bool& hideController,const std::vector<CityLabel>& cities) {
     section(tr("移动模式","Navigation mode"));
+    auto followStation=[&]{s.followISS=true;goToISS(c,s.utc);};
     if(wallpaperActive){
-        const char* movement[]={tr("地图模式","Map mode"),tr("地表视角","Surface view")};
-        int view=c.surfaceView()?1:0;ImGui::SetNextItemWidth(-1);
-        if(ImGui::Combo("##navigationMode",&view,movement,2))c.setSurfaceView(view==1);
+        const char* movement[]={tr("地图模式","Map mode"),tr("地表视角","Surface view"),tr("国际空间站跟随","ISS follow")};
+        int view=s.followISS?2:c.surfaceView()?1:0;ImGui::SetNextItemWidth(-1);
+        if(ImGui::Combo("##navigationMode",&view,movement,3)){
+            if(view==2)followStation();else{s.followISS=false;if(view==0)c.setFlightMode(0);else c.setSurfaceView(true);}
+        }
     }else{
-        const char* movement[]={tr("地图模式 (0)","Map mode (0)"),tr("自由飞行 (1)","Free flight (1)"),tr("飞船惯性 (2)","Spacecraft inertia (2)"),tr("飞机惯性 (3)","Aircraft inertia (3)")};
-        int flightMode=c.flightMode();ImGui::SetNextItemWidth(-1);
-        if(ImGui::Combo("##navigationMode",&flightMode,movement,4))c.setFlightMode(flightMode);
+        const char* movement[]={tr("地图模式 (0)","Map mode (0)"),tr("自由飞行 (1)","Free flight (1)"),tr("飞船惯性 (2)","Spacecraft inertia (2)"),tr("飞机惯性 (3)","Aircraft inertia (3)"),tr("国际空间站跟随 (4)","ISS follow (4)")};
+        int flightMode=s.followISS?4:c.flightMode();ImGui::SetNextItemWidth(-1);
+        if(ImGui::Combo("##navigationMode",&flightMode,movement,5)){
+            if(flightMode==4)followStation();else{s.followISS=false;c.setFlightMode(flightMode);}
+        }
     }
+    if(ImGui::Button(tr("归正 [End]","Rectify [End]"),ImVec2(-1,0)))c.rectify();
     ImGui::BeginDisabled(c.surfaceView());
-    ImGui::Checkbox(tr("惯性参考系（不跟随地球自转）","Inertial frame (Earth rotates)"),&s.inertialCamera);
+    if(ImGui::Checkbox(tr("惯性参考系（地球自转）","Inertial frame (Earth rotates)"),&s.inertialCamera)&&s.inertialCamera)c.horizonLock=false;
     ImGui::EndDisabled();
     if(s.inertialCamera&&!c.surfaceView())ImGui::TextWrapped(tr("时间流动时相机相对宇宙保持固定，地球自行旋转。","As time advances, the camera stays fixed relative to space as Earth spins."));
     if(c.surfaceView()){
         ImGui::TextWrapped(tr("地表位置固定，拖动转动视角，滚轮调节高度。地平线始终对齐。","Fixed surface location. Drag to look around, scroll to change altitude. Horizon stays level."));
         if(ImGui::Button(tr("地平线归正","Level horizon"),ImVec2(-1,0)))c.level();
+    }else if(s.followISS){
+        ImGui::TextWrapped(tr("相机跟随空间站轨道；拖动视角，滚轮调整FOV。","Camera follows the ISS orbit; drag to look, scroll to change FOV."));
+        if(ImGui::Checkbox(tr("自动地平线矫正","Auto level horizon"),&c.horizonLock)&&c.horizonLock){s.inertialCamera=false;c.applyHorizonLock();}
     }else if(c.freeFlight){
         float speed=float(c.speed);
         ImGui::TextDisabled(tr("飞行速度","Flight speed"));
@@ -269,9 +298,7 @@ static void cameraPanel(nav::Camera& c,Settings& s,bool fullscreen,bool& changeF
         if(ImGui::SliderFloat("##flightSpeed",&speed,0.025f,32,"%.2fx",ImGuiSliderFlags_Logarithmic))c.speed=speed;
         ImGui::Text("%.3f / %.3f km/s",c.actualSpeed(),c.assignedSpeed());
         const float pair=halfWidth();
-        if(ImGui::Button(tr("地平线归正","Level horizon"),ImVec2(pair,0)))c.level();
-        ImGui::SameLine();
-        if(ImGui::Button(tr("仅归正滚转","Level roll only"),ImVec2(-1,0)))c.upright();
+        if(ImGui::Checkbox(tr("自动地平线矫正","Auto level horizon"),&c.horizonLock)&&c.horizonLock){s.inertialCamera=false;c.applyHorizonLock();}
         if(ImGui::Button(tr("停止飞行","Stop flight"),ImVec2(-1,0)))c.stop();
     }else{
         const char* projections[]={tr("透视投影","Perspective"),tr("正交投影","Orthographic")};int type=c.orthographicMap?1:0;
@@ -324,7 +351,11 @@ static void cameraPanel(nav::Camera& c,Settings& s,bool fullscreen,bool& changeF
     float h=float(c.altitude());
     ImGui::TextDisabled(tr("海拔高度","Altitude"));
     ImGui::SetNextItemWidth(-1);
-    if(ImGui::SliderFloat("##altitude",&h,float(nav::minHeightKm),float(c.surfaceView()?nav::Camera::surfaceMaxHeightKm:nav::maxHeightKm),"%.3f km",ImGuiSliderFlags_Logarithmic))c.setAltitude(h);
+    if(c.freeFlight){
+        double altitudeKm=c.altitude();
+        if(ImGui::InputDouble("##altitude",&altitudeKm,0.0,0.0,"%.10g",ImGuiInputTextFlags_EnterReturnsTrue))c.setAltitude(altitudeKm);
+        ImGui::TextDisabled("%s",tr("公里（自由飞行无高度上限，回车确认）","km (free flight, no altitude cap; Enter to apply)"));
+    }else if(ImGui::SliderFloat("##altitude",&h,float(nav::minHeightKm),float(c.surfaceView()?nav::Camera::surfaceMaxHeightKm:nav::maxHeightKm),"%.3f km",ImGuiSliderFlags_Logarithmic))c.setAltitude(h);
     ImGui::Checkbox(tr("显示地名（城市 / 城镇 / 村庄）","Place names (all levels)"),&s.showCities);
     if(s.showCities){ImGui::Checkbox(tr("仅显示主要城市","Major cities only"),&s.majorOnly);ImGui::Checkbox(tr("主要城市当地时间","Major city local times"),&s.majorCityTime);if(s.majorCityTime){ImGui::Indent();ImGui::Checkbox(tr("显示相对时差","Show relative time difference"),&s.majorCityOffset);ImGui::Unindent();}}
     if(s.showCities)ImGui::TextDisabled(tr("地名数据：GeoNames · CC BY 4.0","Place names: GeoNames · CC BY 4.0"));
@@ -343,11 +374,29 @@ static void cameraPanel(nav::Camera& c,Settings& s,bool fullscreen,bool& changeF
     if(ImGui::Button(tr("看向太阳","Look at Sun"),ImVec2(pair,0))){if(wallpaperActive)c.setSurfaceView(true);c.look(nav::sunDirection(s.utc));}
     ImGui::SameLine();
     if(ImGui::Button(tr("看向月球","Look at Moon"),ImVec2(-1,0))){if(wallpaperActive)c.setSurfaceView(true);c.look(nav::moonPosition(s.utc)-c.position());}
+    if(!wallpaperActive&&ImGui::Button(tr("前往月球附近（1000公里）","Visit Moon (1000 km)"),ImVec2(-1,0))){s.followISS=false;goToMoon(c,s.utc,1000.0);}
+    {
+        section(tr("国际空间站（模拟轨道）","ISS (simulated orbit)"));
+        const auto iss=nav::issPosition(s.utc);
+        const double lat=glm::degrees(std::asin(iss.y/glm::length(iss))),lon=glm::degrees(std::atan2(iss.x,iss.z));
+        ImGui::Text("%.2f %s / %.2f %s",std::abs(lat),lat>=0?"N":"S",std::abs(lon),lon>=0?"E":"W");
+        ImGui::Text("%.1f km / %.2f min",glm::length(iss)-nav::radiusKm,1440.0/nav::issElements.meanMotion);
+        ImGui::Checkbox(tr("显示空间站轨道","Show ISS orbit"),&s.showISSOrbit);
+        if(!wallpaperActive)ImGui::Checkbox(tr("显示空间站位置","Show ISS marker"),&s.showISS);
+        if(!wallpaperActive&&ImGui::Button(tr("前往国际空间站","Visit ISS"),ImVec2(-1,0))){s.followISS=false;goToISS(c,s.utc);}
+
+        ImGui::TextWrapped(tr("启动时获取轨道参数，运行中本地推算。历史轨迹为近似。","Elements fetched on startup; locally propagated. Historical trajectory is approximate."));
+        ImGui::Text("%s %s",tr("轨道历元","Epoch"),utcLabel(nav::issElements.epoch).c_str());
+        if(!s.issStatus.empty())ImGui::TextWrapped("%s",s.issStatus.c_str());
+        ImGui::BeginDisabled(s.issFetching||s.issRefreshRequested);
+        if(ImGui::Button(s.issFetching?tr("正在获取空间站轨道…","Fetching ISS elements..."):tr("获取真实空间站轨道","Refresh real ISS orbit"),ImVec2(-1,0)))s.issRefreshRequested=true;
+        ImGui::EndDisabled();
+    }
 
     if(ImGui::CollapsingHeader(tr("快捷键帮助","Keyboard shortcuts"))){
-        if(wallpaperActive)ImGui::TextWrapped(tr("0：地图。1：地表视角。地表拖动转头，滚轮升降，End 归正地平线。不支持自由飞行。Ctrl+Alt+U 显示设置。","0: map. 1: surface view. Drag to look, wheel to change height, End to level the horizon. No free flight. Ctrl+Alt+U shows settings."));
+        if(wallpaperActive)ImGui::TextWrapped(tr("0：地图。1：地表视角。地表拖动转头，滚轮升降，End 归正地平线。不支持自由飞行。Ctrl+Alt+U 显示设置。","0: map. 1: surface view. 2: ISS follow. Drag to look; wheel changes height or ISS FOV. No free flight. Ctrl+Alt+U shows settings."));
         else
-        ImGui::TextWrapped(tr("拖动：旋转地球 / 自由视角。滚轮：缩放 / 速度。WASD、R/F：移动。Q/E：滚转。Shift：加速。0–3：切换模式。End：归正。X：停止。U / H：隐藏或显示界面。F11：切换全屏。","Drag: rotate globe / free view. Wheel: zoom / speed. WASD, R/F: move. Q/E: roll. Shift: boost. 0–3: modes. End: level. X: stop. U/H: toggle UI. F11: fullscreen."));
+        ImGui::TextWrapped(tr("拖动：旋转地球 / 自由视角。滚轮：缩放 / 速度。WASD、R/F：移动。Q/E：滚转。Shift：加速。0–3：切换模式。End：归正。X：停止。U / H：隐藏或显示界面。F11：切换全屏。","Drag: rotate globe / free view. Wheel: zoom / speed. WASD, R/F: move. Q/E: roll. Shift: boost. 0–4: modes. End: level. X: stop. U/H: toggle UI. F11: fullscreen."));
     }
 }
 static void environmentPanel(Settings& s){
@@ -448,10 +497,16 @@ static void photoPanel(nav::Camera& c,Settings& s){
         if(ImGui::SliderFloat("##orthoheight",&viewHeight,0.02f,400000.0f,"%.3f km",ImGuiSliderFlags_Logarithmic))c.setOrthoHalfHeight(viewHeight*0.5);
         ImGui::TextDisabled(tr("正交缩放与 FOV、海拔独立","Orthographic zoom is independent of FOV / altitude"));
     }else{
-        float fov=float(c.fovY);
+        double fov=c.fovY;
         ImGui::TextDisabled(tr("垂直视野 FOV","Vertical FOV"));
         ImGui::SetNextItemWidth(-1);
-        if(ImGui::SliderFloat("##fov",&fov,25.0f,100.0f,"%.0f deg"))c.fovY=fov;
+        if(ImGui::InputDouble("##fov",&fov,0.0,0.0,"%.12g",ImGuiInputTextFlags_EnterReturnsTrue))c.setFov(fov);
+        double exponent=std::log10(c.fovY);
+        const double fovMinLog=-19.0,fovMaxLog=std::log10(120.0);
+        ImGui::SetNextItemWidth(-1);
+        if(ImGui::SliderScalar("##fovLog",ImGuiDataType_Double,&exponent,&fovMinLog,&fovMaxLog,""))c.setFov(std::pow(10.0,exponent));
+        ImGui::TextDisabled("%.12g deg",c.fovY);
+        if(c.fovY<1e-4)ImGui::TextWrapped(tr("极小视角受GPU浮点精度限制，可能无法分辨像素差异。","At extreme zoom, GPU floating-point precision may limit visible detail."));
     }
     section(tr("曝光","Exposure"));
     ImGui::Checkbox(tr("自动曝光","Auto exposure"),&s.camera.automatic);
@@ -494,9 +549,9 @@ static void postPanel(Settings& s){
 static int headless(const fs::path& base,const std::vector<std::wstring>& args) {
     nav::Camera camera; camera.fovY=90.0; Settings s;
     fs::path out=base/"renders"/"test.png";
-    int width=960,height=600,frames=1;bool moving=false,rotateView=false,wallpaperReadbackTest=false;
+    int width=960,height=600,frames=1;bool moving=false,rotateView=false,wallpaperReadbackTest=false,cliFreeFlight=false,cliISS=false;
     int spp=0,ptDepth=5,ptDirections=2,ptSteps=32,ptSunSamples=2;bool compare=false;int probeBatches=0;
-    double lon=110,lat=24,alt=3123.822,orthoHeight=0.0; bool autoDay=true,level=false,lookSun=false,lookMoon=false,orthographic=false;
+    double lon=110,lat=24,alt=3123.822,orthoHeight=0.0,moonAltitude=-1.0; bool autoDay=true,level=false,lookSun=false,lookMoon=false,orthographic=false;
     for(size_t i=1;i<args.size();i++) {
         auto a=args[i];
         auto value=[&]()->const std::wstring& { if(++i>=args.size()) throw std::runtime_error("Missing CLI value"); return args[i]; };
@@ -518,11 +573,13 @@ static int headless(const fs::path& base,const std::vector<std::wstring>& args) 
         else if(a==L"--level") {level=true;autoDay=false;}
         else if(a==L"--orthographic")orthographic=true;
         else if(a==L"--ortho-height"){orthoHeight=std::stod(value());orthographic=true;}
-        else if(a==L"--fov")camera.fovY=std::clamp(std::stod(value()),10.0,110.0);
+        else if(a==L"--fov")camera.setFov(std::stod(value()));
         else if(a==L"--look-sun")lookSun=true;
         else if(a==L"--look-moon")lookMoon=true;
         else if(a==L"--moving") moving=true;
         else if(a==L"--wallpaper-readback-test")wallpaperReadbackTest=true;
+        else if(a==L"--free-flight")cliFreeFlight=true;else if(a==L"--iss")cliISS=true;
+        else if(a==L"--moon-alt")moonAltitude=std::max(0.005,std::stod(value()));
         else if(a==L"--inertial-camera")s.inertialCamera=true;
         else if(a==L"--rotate-view") rotateView=true;
         else if(a==L"--full-sky-lut") s.camera.skyCull=false;
@@ -567,10 +624,11 @@ static int headless(const fs::path& base,const std::vector<std::wstring>& args) 
     width=glm::clamp(width,16,7680);height=glm::clamp(height,16,4320);
     s.steps=glm::clamp(s.steps,8,128);frames=glm::clamp(frames,1,1000);
     if(autoDay){daylight(camera,s.utc);camera.setAltitude(alt);} else camera.reset(lon,lat,alt);
-    camera.setOrthographic(orthographic);
+    if(cliFreeFlight){camera.setFlightMode(1);camera.setAltitude(alt);}camera.setOrthographic(orthographic);
     if(orthoHeight>0.0)camera.setOrthoHalfHeight(orthoHeight*0.5);
     if(level) camera.level();
     if(lookSun)camera.look(nav::sunDirection(s.utc));
+    if(moonAltitude>=0.0)goToMoon(camera,s.utc,moonAltitude);if(cliISS){goToISS(camera,s.utc);if(level)camera.level();}
     if(lookMoon)camera.look(nav::moonPosition(s.utc)-camera.position());
     Renderer r; r.init(base,nullptr); r.target(width,height);
     auto f=frameOf(camera,s);
@@ -617,7 +675,7 @@ static int headless(const fs::path& base,const std::vector<std::wstring>& args) 
         std::ofstream timing(out.wstring()+L".readback.txt");timing<<"BGRA readback "<<readbackMs<<" ms average, "<<pixels.size()<<" pixels\n";
     }
     auto start=Clock::now();
-    for(int i=0;i<frames;i++){if(moving){const double oldUtc=s.utc;s.utc+=60.0;if(s.inertialCamera)camera.rebaseInertial(oldUtc,s.utc);s.cloudRotation=std::remainder(s.cloudRotation+s.cloudSpeed/60.0,360.0);}if(rotateView){auto d=glm::angleAxis(glm::radians(13.0),camera.up())*camera.forward();camera.look(d);}if(moving||rotateView)f=frameOf(camera,s);r.render(f,displayOf(s),true,{},s.camera);}
+    for(int i=0;i<frames;i++){if(moving){const double oldUtc=s.utc;s.utc+=60.0;if(s.inertialCamera)camera.rebaseInertial(oldUtc,s.utc);s.cloudRotation=std::remainder(s.cloudRotation+s.cloudSpeed/60.0,360.0);}if(rotateView){auto d=glm::angleAxis(glm::radians(13.0),camera.up())*camera.forward();camera.look(d);}if(cliISS&&moving)camera.trackPosition(nav::issPosition(s.utc),s.inertialCamera);if(moving||rotateView)f=frameOf(camera,s);r.render(f,displayOf(s),true,{},s.camera);}
     double ms=std::chrono::duration<double,std::milli>(Clock::now()-start).count()/frames;
     r.save(out,out.extension()==L".hdr");
     std::ofstream log(out.wstring()+L".txt");
@@ -644,6 +702,111 @@ static std::vector<CityLabel> loadCities(const fs::path& base) {
         result.push_back(std::move(c));
     }
     return result;
+}
+struct OrbitStroke{glm::dvec2 a,b;bool past;};
+static bool projectOrbitPoint(const nav::Camera& camera,glm::dvec2 extent,glm::dvec3 p,glm::dvec2& pixel){
+    const auto eye=camera.position(),delta=p-eye,front=camera.forward();
+    const bool ortho=camera.orthographic();const double z=glm::dot(delta,front),d2=glm::dot(delta,delta);
+    if(d2<1e-10||(!ortho&&z<=1e-6))return false;
+    if(ortho){
+        const double along=glm::dot(p,front);auto perp=p-front*along;
+        if(along>0.0&&glm::dot(perp,perp)<nav::radiusKm*nav::radiusKm)return false;
+    }else{
+        const double t=glm::clamp(-glm::dot(eye,delta)/d2,0.0,1.0);
+        if(t>0.0&&t<1.0&&glm::length(eye+t*delta)<nav::radiusKm)return false;
+    }
+    const double focal=extent.y/(2.0*(ortho?camera.orthoHalfHeight():std::tan(glm::radians(camera.fovY)*0.5)));
+    const double den=ortho?1.0:z;
+    pixel=extent*.5+glm::dvec2(focal*glm::dot(delta,camera.right())/den,-focal*glm::dot(delta,camera.up())/den);
+    return std::isfinite(pixel.x)&&std::isfinite(pixel.y);
+}
+static bool clipOrbitSegment(glm::dvec2& a,glm::dvec2& b,glm::dvec2 extent){
+    const auto d=b-a;double lo=0.0,hi=1.0;
+    auto test=[&](double p,double q){if(p==0.0)return q>=0.0;const double t=q/p;if(p<0.0)lo=std::max(lo,t);else hi=std::min(hi,t);return lo<=hi;};
+    if(!test(-d.x,a.x)||!test(d.x,extent.x-a.x)||!test(-d.y,a.y)||!test(d.y,extent.y-a.y))return false;
+    const auto origin=a;a=glm::clamp(origin+d*lo,glm::dvec2(0),extent);b=glm::clamp(origin+d*hi,glm::dvec2(0),extent);
+    return glm::distance(a,b)>.01;
+}
+static std::vector<OrbitStroke> issOrbitStrokes(const nav::Camera& camera,glm::dvec2 extent,double utc){
+    std::vector<OrbitStroke> out;out.reserve(768);
+    // Freeze the current Earth rotation and current precessing orbital plane
+    // for every sample. The two half revolutions belong to one spatial ellipse,
+    // rather than a trail in ground-fixed coordinates.
+    for(bool past:{true,false}){
+        double dashPhase=0;
+        glm::dvec2 prev{};bool prevOK=projectOrbitPoint(camera,extent,nav::issOrbitPoint(utc,0),prev);
+        constexpr int N=256;
+        for(int i=1;i<=N;++i){
+            glm::dvec2 next{};bool nextOK=projectOrbitPoint(camera,extent,nav::issOrbitPoint(utc,(past?-0.5:0.5)*double(i)/N),next);
+            if(prevOK&&nextOK){
+                glm::dvec2 a=prev,b=next;
+                if(clipOrbitSegment(a,b,extent)){
+                    if(past)out.push_back({a,b,true});
+                    else{
+                        const auto d=b-a;const double length=glm::length(d);
+                        for(double v=0;v<length;){
+                            const bool visible=dashPhase<10.0;
+                            const double span=std::min(length-v,(visible?10.0:17.0)-dashPhase);
+                            if(span<=1e-9){dashPhase=0.0;continue;}
+                            if(visible)out.push_back({a+d*(v/length),a+d*((v+span)/length),false});
+                            v+=span;dashPhase=std::fmod(dashPhase+span,17.0);
+                        }
+                    }
+                }else dashPhase=0;
+            }else dashPhase=0;
+            prev=next;prevOK=nextOK;
+        }
+    }
+    return out;
+}
+static void drawISSOrbit(const nav::Camera& camera,ImVec2 top,ImVec2 extent,double utc){
+    auto draw=ImGui::GetWindowDrawList();auto strokes=issOrbitStrokes(camera,{extent.x,extent.y},utc);
+    draw->PushClipRect(top,{top.x+extent.x,top.y+extent.y},true);
+    for(const auto& v:strokes){
+        ImVec2 a{float(v.a.x)+top.x,float(v.a.y)+top.y},b{float(v.b.x)+top.x,float(v.b.y)+top.y};
+        draw->AddLine(a,b,IM_COL32(0,0,0,180),3.5f);
+        draw->AddLine(a,b,v.past?IM_COL32(255,220,75,255):IM_COL32(205,230,255,235),1.8f);
+    }
+    draw->PopClipRect();
+}
+static void drawISSOrbitWallpaper(HDC dc,int w,int h,const nav::Camera& camera,const Settings& settings){
+    auto lines=issOrbitStrokes(camera,{double(w),double(h)},settings.utc);
+    HPEN shadow=CreatePen(PS_SOLID,4,RGB(15,18,22)),past=CreatePen(PS_SOLID,2,RGB(255,220,75)),future=CreatePen(PS_SOLID,2,RGB(205,230,255));
+    HGDIOBJ original=SelectObject(dc,shadow);
+    for(auto& s:lines){MoveToEx(dc,int(std::lround(s.a.x)),int(std::lround(s.a.y)),nullptr);LineTo(dc,int(std::lround(s.b.x)),int(std::lround(s.b.y)));}
+    for(auto& s:lines){SelectObject(dc,s.past?past:future);MoveToEx(dc,int(std::lround(s.a.x)),int(std::lround(s.a.y)),nullptr);LineTo(dc,int(std::lround(s.b.x)),int(std::lround(s.b.y)));}
+    SelectObject(dc,original);DeleteObject(shadow);DeleteObject(past);DeleteObject(future);
+    glm::dvec2 p;
+    if(!settings.followISS&&projectOrbitPoint(camera,{double(w),double(h)},nav::issPosition(settings.utc),p)&&p.x>8&&p.x<w-8&&p.y>8&&p.y<h-8){
+        auto brush=CreateSolidBrush(RGB(120,230,255));HGDIOBJ oldBrush=SelectObject(dc,brush);HGDIOBJ oldPen=SelectObject(dc,GetStockObject(BLACK_PEN));
+        Ellipse(dc,int(p.x)-5,int(p.y)-5,int(p.x)+5,int(p.y)+5);
+        SelectObject(dc,oldBrush);SelectObject(dc,oldPen);DeleteObject(brush);
+        SetTextColor(dc,RGB(180,240,255));TextOutW(dc,int(p.x)+8,int(p.y)-8,L"ISS",3);
+    }
+}
+static void drawISS(const nav::Camera& camera,ImVec2 top,ImVec2 extent,double utc){
+    const auto p=nav::issPosition(utc),eye=camera.position(),delta=p-eye,front=camera.forward();
+    const double z=glm::dot(delta,front);
+    if(glm::dot(delta,delta)<1e-8||(!camera.orthographic()&&z<=0.0))return;
+    if(camera.orthographic()){
+        const double along=glm::dot(p,front);
+        const auto perp=p-front*along;
+        if(along>0.0&&glm::dot(perp,perp)<nav::radiusKm*nav::radiusKm)return;
+    }else{
+        const double t=glm::clamp(-glm::dot(eye,delta)/glm::dot(delta,delta),0.0,1.0);
+        if(t>0.0&&t<1.0&&glm::length(eye+t*delta)<nav::radiusKm)return;
+    }
+    const double focal=extent.y/(2.0*(camera.orthographic()?camera.orthoHalfHeight():std::tan(glm::radians(camera.fovY)*0.5)));
+    const double denom=camera.orthographic()?1.0:z;
+    const auto x=top.x+extent.x*.5+focal*glm::dot(delta,camera.right())/denom;
+    const auto y=top.y+extent.y*.5-focal*glm::dot(delta,camera.up())/denom;
+    if(x<top.x+8||y<top.y+8||x>top.x+extent.x-8||y>top.y+extent.y-8)return;
+    auto d=ImGui::GetWindowDrawList();ImVec2 pos{float(x),float(y)};d->PushClipRect(top,{top.x+extent.x,top.y+extent.y},true);
+    d->AddCircleFilled(pos,6.f,IM_COL32(0,0,0,220));d->AddCircleFilled(pos,4.f,IM_COL32(100,220,255,255));
+    const char* label=tr("国际空间站 ISS","ISS");
+    d->AddText({pos.x+9,pos.y-8},IM_COL32(0,0,0,255),label);
+    d->AddText({pos.x+8,pos.y-9},IM_COL32(140,230,255,255),label);
+    d->PopClipRect();
 }
 static void drawCities(const std::vector<CityLabel>& cities,PlaceIndex& places,const nav::Camera& camera,ImVec2 top,ImVec2 extent,const Settings& settings){
     const auto eye=camera.position(),front=camera.forward(),right=camera.right(),up=camera.up();
@@ -736,7 +899,7 @@ public:
     ~WallpaperOverlay(){for(auto f:cityFont_)if(f)DeleteObject(f);if(clockFont_)DeleteObject(clockFont_);if(prefixFont_)DeleteObject(prefixFont_);if(dateFont_)DeleteObject(dateFont_);}
     void draw(HDC dc,int w,int h,const std::vector<CityLabel>& cities,PlaceIndex& places,const nav::Camera& camera,const Settings& settings){
         const bool showCities=settings.showCities,showSurface=camera.surfaceView(),showClock=showSurface?settings.surfaceClock:settings.wallpaperClock;
-        fonts(h);const int saved=SaveDC(dc);SetBkMode(dc,TRANSPARENT);
+        fonts(h);const int saved=SaveDC(dc);SetBkMode(dc,TRANSPARENT);if(settings.showISSOrbit)drawISSOrbitWallpaper(dc,w,h,camera,settings);
         const int topClock=std::max(12,int(h*.038)),clockHeight=std::clamp(int(h*.043),40,100);
         struct Box{int l,t,r,b;};std::vector<Box> accepted;accepted.reserve(128);
         if(showClock||showSurface)accepted.push_back({w/2-int(w*.18),topClock-8,w/2+int(w*.18),topClock+(showClock?clockHeight+std::max(48,int(h*.042)):0)+(showSurface?std::max(40,int(h*.040)):0)});
@@ -835,6 +998,137 @@ struct PathJob {
     double elapsed=0;
     fs::path file;
 };
+
+template<class F> static void sessionFields(Settings& s,PathJob& p,int& page,bool& wallpaper,F field){
+    field("utc",s.utc,-2208988800.0,4133980800.0);
+    field("live",s.live,0.0,1.0);
+    field("animate",s.animate,0.0,1.0);
+    field("disk",s.disk,0.0,1.0);
+    field("channelKnee",s.channelKnee,0.0,1.0);
+    field("inertialCamera",s.inertialCamera,0.0,1.0);
+    field("showISS",s.showISS,0.0,1.0);
+    field("showISSOrbit",s.showISSOrbit,0.0,1.0);
+    field("followISS",s.followISS,0.0,1.0);
+    field("timeSpeed",s.timeSpeed,1.0,86400.0);
+    field("exposure",s.exposure,-10.0,10.0);
+    field("knee",s.knee,0.0,1.0);
+    field("manualEV",s.manualEV,-8.0,32.0);
+    field("camera.automatic",s.camera.automatic,0.0,1.0);
+    field("camera.bloom",s.camera.bloom,0.0,1.0);
+    field("camera.lens",s.camera.lens,0.0,1.0);
+    field("camera.wide",s.camera.wide,0.0,1.0);
+    field("camera.planetMeter",s.camera.planetMeter,0.0,1.0);
+    field("camera.skyCull",s.camera.skyCull,0.0,1.0);
+    field("camera.scatter",s.camera.scatter,0.0,1.0);
+    field("camera.adaptation",s.camera.adaptation,0.01,1.0);
+    field("camera.lensStrength",s.camera.lensStrength,0.0,2.0);
+    field("camera.viewMode",s.camera.viewMode,0.0,4.0);
+    field("camera.skyWidth",s.camera.skyWidth,64.0,1024.0);
+    field("camera.skyRows",s.camera.skyRows,48.0,256.0);
+    field("bloomIntensity",s.bloomIntensity,0.0,0.3);
+    field("cityLight",s.cityLight,0.0,10.0);
+    field("showCities",s.showCities,0.0,1.0);
+    field("cityScatter",s.cityScatter,0.0,1.0);
+    field("cityMultiScatter",s.cityMultiScatter,0.0,1.0);
+    field("cityCloudLighting",s.cityCloudLighting,0.0,1.0);
+    field("clouds",s.clouds,0.0,1.0);
+    field("aurora",s.aurora,0.0,1.0);
+    field("liveClouds",s.liveClouds,0.0,1.0);
+    field("cloudSpeed",s.cloudSpeed,-360.0,360.0);
+    field("auroraGain",s.auroraGain,0.0,100.0);
+    field("cloudRotation",s.cloudRotation,-360.0,360.0);
+    field("galaxy",s.galaxy,0.0,1000000.0);
+    field("glow",s.glow,0.0,100000.0);
+    field("alpha",s.alpha,0.003,0.15);
+    field("scale",s.scale,0.25,1.0);
+    field("wallpaperFps",s.wallpaperFps,0.0,180.0);
+    field("wallpaperClock",s.wallpaperClock,0.0,1.0);
+    field("clockPrefix",s.clockPrefix,0.0,1.0);
+    field("majorOnly",s.majorOnly,0.0,1.0);
+    field("majorCityTime",s.majorCityTime,0.0,1.0);
+    field("majorCityOffset",s.majorCityOffset,0.0,1.0);
+    field("surfaceClock",s.surfaceClock,0.0,1.0);
+    field("clockMode",s.clockMode,0.0,2.0);
+    field("clockOffsetMinutes",s.clockOffsetMinutes,-720.0,840.0);
+    field("clockCity",s.clockCity,-1.0,1000000.0);
+    field("steps",s.steps,8.0,128.0);
+    field("cityDirections",s.cityDirections,4.0,128.0);
+    field("sunSamples",s.sunSamples,1.0,128.0);
+    field("pt.width",p.width,64.0,7680.0);
+    field("pt.height",p.height,64.0,4320.0);
+    field("pt.spp",p.spp,1.0,2048.0);
+    field("pt.depth",p.depth,1.0,12.0);
+    field("pt.directions",p.directions,1.0,1024.0);
+    field("pt.steps",p.steps,8.0,128.0);
+    field("pt.sunSamples",p.sunSamples,1.0,32.0);
+    field("pt.hdr",p.hdr,0.0,1.0);
+    field("page",page,0.0,6.0);field("wallpaper",wallpaper,0.0,1.0);
+    // NEAR_IMAGERY_FIELD
+}
+static std::string settingsFingerprint(Settings& s,const nav::Camera& camera,PathJob& p,int page,bool wallpaper){
+    std::ostringstream out;out.imbue(std::locale::classic());out<<std::setprecision(17);
+    sessionFields(s,p,page,wallpaper,[&](const char* key,auto& value,double,double){
+        std::string_view k(key);
+        if(k=="cloudRotation"||(k=="utc"&&(s.live||s.animate)))return;
+        out<<key<<"="<<value<<";";
+    });
+    out<<camera.fovY<<";"<<camera.speed<<";"<<camera.horizonLock<<";"<<camera.flightMode()<<";"<<camera.surfaceView()<<";"<<camera.orthographicMap<<";";
+    if(camera.orthographic())out<<camera.orthoHalfHeight()<<";";
+    // The auto-orbit, inertial rebasing and free-drift motion don't represent
+    // a user setting edit. Their final position is still saved on exit.
+    if(!s.followISS&&!s.inertialCamera&&camera.actualSpeed()==0.0)camera.saveState(out);
+    return out.str();
+}
+static bool saveSession(const fs::path& path,Settings& s,const nav::Camera& camera,PathJob& p,int page,bool wallpaper){
+    try{
+        const fs::path temp=path.wstring()+L".pending";
+        std::ofstream out(temp,std::ios::trunc);
+        if(!out)return false;
+        out.imbue(std::locale::classic());out<<std::setprecision(17)<<"version=1\n";
+        sessionFields(s,p,page,wallpaper,[&](const char* key,auto& value,double,double){out<<key<<"="<<value<<"\n";});
+        out<<"cameraState=";camera.saveState(out);out<<"\n";
+        out.close();if(!out)return false;
+        return MoveFileExW(temp.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)!=0;
+    }catch(...){return false;}
+}
+static bool loadSession(const fs::path& path,Settings& s,nav::Camera& camera,PathJob& p,int& page,bool& wallpaper){
+    try{
+        std::error_code ec;const auto size=fs::file_size(path,ec);if(ec||size>65536)return false;
+        std::ifstream in(path);if(!in)return false;
+        std::unordered_map<std::string,std::string> values;std::string line;
+        while(std::getline(in,line)){
+            if(!line.empty()&&line.back()=='\r')line.pop_back();
+            const auto eq=line.find('=');if(eq!=std::string::npos)values[line.substr(0,eq)]=line.substr(eq+1);
+        }
+        if(values["version"]!="1")return false;
+        sessionFields(s,p,page,wallpaper,[&](const char* key,auto& value,double low,double high){
+            const auto it=values.find(key);if(it==values.end())return;
+            std::istringstream src(it->second);src.imbue(std::locale::classic());double v;
+            if(src>>v&&std::isfinite(v)){using T=std::remove_reference_t<decltype(value)>;value=static_cast<T>(std::clamp(v,low,high));}
+        });
+        const auto it=values.find("cameraState");
+        if(it!=values.end()){std::istringstream src(it->second);src.imbue(std::locale::classic());camera.loadState(src);}
+        if(s.inertialCamera)camera.horizonLock=false;
+        if(s.live)s.animate=false;
+        if(s.wallpaperFps!=0&&s.wallpaperFps!=30&&s.wallpaperFps!=60&&s.wallpaperFps!=180)s.wallpaperFps=30;
+        if(s.followISS&&!camera.freeFlight)s.followISS=false;
+        return true;
+    }catch(...){return false;}
+}
+static bool sessionProbe(const fs::path& base){
+    Settings s;PathJob p;nav::Camera camera;int page=4;bool wall=true;
+    s.utc=1780772400.;s.timeSpeed=1234.;s.animate=false;s.camera.lens=false;s.camera.skyWidth=512;s.cityLight=2.5;s.followISS=true;
+    s.wallpaperFps=60;s.inertialCamera=true;s.showISSOrbit=true;p.spp=32;p.width=2560;p.height=1600;
+    goToISS(camera,s.utc);camera.setFov(1e-8);camera.roll(.42);camera.look(camera.forward()+camera.up()*.2);
+    const auto pos=camera.position(),front=camera.forward(),up=camera.up();
+    auto path=base/"session-settings-probe.ini";
+    if(!saveSession(path,s,camera,p,page,wall))return false;
+    Settings loaded;PathJob loadedPt;nav::Camera loadedCamera;int loadedPage=0;bool loadedWall=false;
+    if(!loadSession(path,loaded,loadedCamera,loadedPt,loadedPage,loadedWall))return false;
+    bool ok=loaded.utc==s.utc&&loaded.timeSpeed==s.timeSpeed&&!loaded.animate&&!loaded.camera.lens&&loaded.camera.skyWidth==512&&loaded.cityLight==2.5&&loaded.followISS&&loaded.inertialCamera&&loaded.wallpaperFps==60&&loaded.showISSOrbit&&loadedPt.spp==32&&loadedPt.width==2560&&loadedPage==4&&loadedWall&&loadedCamera.fovY==camera.fovY&&glm::distance(pos,loadedCamera.position())<1e-8&&glm::distance(front,loadedCamera.forward())<1e-12&&glm::distance(up,loadedCamera.up())<1e-12;
+    std::ofstream log(base/"session-settings-probe.log");log<<"Settings round-trip (camera, quality, time, ISS, wallpaper and path tracing): "<<ok<<"\n";return ok;
+}
+
 static void pathPanel(PathJob& p,Settings& s,bool& valid,std::string& status){
     section(tr("离线路径追踪","Offline path tracing"));
     ImGui::TextWrapped(tr("独立于实时 LUT 的球形大气多次散射、陆地漫反射、海面 GGX。渲染时锁定相机与时间。","Independent spherical-atmosphere path tracing, diffuse land and GGX ocean. Camera and time are frozen during rendering."));
@@ -914,12 +1208,18 @@ static int interactive(const fs::path& base,const fs::path& uiSmoke={},int smoke
     Renderer r; r.init(base,w);r.initGui(w);
     Settings s; nav::Camera camera;camera.fovY=90.0;daylight(camera,s.utc);camera.setAltitude(3123.822);
     std::future<livecloud::Result> cloudJob;auto nextCloudCheck=Clock::time_point::min();
+    const auto cachedISS=iss::loadCached(base);
+    if(cachedISS.ok)nav::issElements=cachedISS.elements;
+    s.issStatus=cachedISS.ok?"Cached elements; checking updates":"Bundled elements; checking updates";
+    auto issJob=std::async(std::launch::async,[base]{return iss::fetch(base);});
+    s.issFetching=true;
     const auto cloudCancel=std::make_shared<std::atomic_bool>(false);
     struct CancelCloudOnExit{std::shared_ptr<std::atomic_bool> flag;~CancelCloudOnExit(){flag->store(true);}} cancelCloudOnExit{cloudCancel};
     bool checkedLocalCloud=false,cloudJobCacheOnly=false;
     const auto cities=loadCities(base);
     PlaceIndex places(base/"assets"/"places.bin");
     if(!uiSmoke.empty())s.showCities=true;
+    if(!uiSmoke.empty()&&smokePage==7){s.showISSOrbit=true;s.showISS=true;s.showCities=false;s.live=s.animate=false;s.utc=1780772400.0;s.camera.automatic=false;s.manualEV=1.7f;camera.reset(-95,20,14000);camera.fovY=70;camera.setOrthographic(true);camera.setOrthoHalfHeight(8400);}
     Frame previous{}; bool valid=false,showPanel=true,dragging=false,fullscreen=false;
     WallpaperHost wallpaper;WallpaperOverlay wallpaperOverlay;std::vector<uint32_t> wallpaperPixels;
     WINDOWPLACEMENT normalPlacement{sizeof(WINDOWPLACEMENT)};bool controllerDocked=false,firstWallpaperFrame=false;
@@ -933,15 +1233,41 @@ static int interactive(const fs::path& base,const fs::path& uiSmoke={},int smoke
     auto toggleController=[&]{auto h=glfwGetWin32Window(w);if(IsIconic(h)){ShowWindow(h,SW_RESTORE);SetForegroundWindow(h);}else glfwIconifyWindow(w);};
     int windowX=0,windowY=0,windowW=1440,windowH=900;bool wasMaximized=false;
     glm::dvec2 prevMouse{};
-    auto last=Clock::now(); double renderMs=0;
-    std::string status;int smokeFrames=0,page=std::clamp(smokePage,0,6);
+    auto last=Clock::now(); double renderMs=0; bool wallpaperCovered=false,controllerCovered=false;auto nextVisibilityCheck=Clock::time_point::min();
+    std::string status;int smokeFrames=0,page=smokePage==7?0:std::clamp(smokePage,0,6);
     PathJob pt;bool comparisonCaptured=false,progressCaptured=false;int previewBatches=0;
+    const bool persist=instance!=nullptr;
+    const auto settingsPath=base/"session-settings.ini";
+    bool restoreWallpaper=false;
+    if(persist&&loadSession(settingsPath,s,camera,pt,page,restoreWallpaper)){
+        initialWallpaper=initialWallpaper||restoreWallpaper;
+        if(initialWallpaper)showPanel=true;
+        if(s.live)s.utc=nowUTC();
+    }
+    auto savedFingerprint=settingsFingerprint(s,camera,pt,page,initialWallpaper);
+    bool settingsDirty=false;
+    auto saveDeadline=Clock::time_point::max();
+    auto persistSession=[&]{if(persist&&!saveSession(settingsPath,s,camera,pt,page,wallpaper.active()))status=tr("无法保存本地设置","Unable to save local settings");};
     if(comparePreview){page=6;pt.mode=1;pt.spp=128;pt.start=Clock::now();}
     if(progressPreview){page=6;pt.mode=1;pt.width=2560;pt.height=1600;pt.spp=253;pt.directions=16;s.disk=false;pt.start=Clock::now();}
     while(true) {
+        if(persist){
+            auto fingerprint=settingsFingerprint(s,camera,pt,page,wallpaper.active()||initialWallpaper);
+            if(fingerprint!=savedFingerprint){savedFingerprint=std::move(fingerprint);settingsDirty=true;saveDeadline=Clock::now()+std::chrono::milliseconds(350);}
+            if(settingsDirty&&Clock::now()>=saveDeadline){persistSession();settingsDirty=false;}
+        }
         if(glfwWindowShouldClose(w)){if(!wallpaper.active())break;glfwSetWindowShouldClose(w,GLFW_FALSE);glfwIconifyWindow(w);}
         if(wallpaper.active()&&(wallpaper.exitRequested()||!wallpaper.alive()))stopWallpaper();
         if(wallpaper.active()&&wallpaper.uiRequested())toggleController();
+        if(issJob.valid()&&issJob.wait_for(std::chrono::seconds(0))==std::future_status::ready){
+            auto result=issJob.get();s.issFetching=false;
+            if(result.ok){nav::issElements=result.elements;s.issStatus=result.status;}
+            else s.issStatus=result.status+"; using local elements";
+        }
+        if(s.issRefreshRequested&&!issJob.valid()){
+            s.issRefreshRequested=false;s.issFetching=true;s.issStatus="Fetching latest ISS orbital elements";
+            issJob=std::async(std::launch::async,[base]{return iss::fetch(base);});
+        }
         // HTTP and WIC decoding run on a worker; the Vulkan swap is on the render thread.
         if(pt.mode==0){
             if(cloudJob.valid()&&cloudJob.wait_for(std::chrono::seconds(0))==std::future_status::ready){
@@ -974,12 +1300,26 @@ static int interactive(const fs::path& base,const fs::path& uiSmoke={},int smoke
         if(instance&&instance->activationRequested()){auto h=glfwGetWin32Window(w);if(IsIconic(h))ShowWindow(h,SW_RESTORE);SetForegroundWindow(h);showPanel=true;}
         glfwPollEvents();
         int fw=0,fh=0;glfwGetFramebufferSize(w,&fw,&fh);
-        auto tick=Clock::now();double dt=std::min(0.1,std::chrono::duration<double>(tick-last).count());last=tick;
-        if(pt.mode==0){const double oldUtc=s.utc;if(s.live)s.utc=nowUTC(); else if(s.animate)s.utc+=dt*s.timeSpeed;if(s.inertialCamera)camera.rebaseInertial(oldUtc,s.utc); s.cloudRotation=std::remainder(s.cloudRotation+s.cloudSpeed*dt*(s.animate?s.timeSpeed:1.0)/3600.0,360.0);}
+        auto tick=Clock::now();const double elapsed=std::chrono::duration<double>(tick-last).count();double dt=std::min(0.1,elapsed);last=tick;
+        const bool minimized=fw<=0||fh<=0||glfwGetWindowAttrib(w,GLFW_ICONIFIED)||!IsWindowVisible(glfwGetWin32Window(w));
+        if(wallpaper.active()){
+            if(tick>=nextVisibilityCheck||firstWallpaperFrame){
+                const bool wasCovered=wallpaperCovered;
+                wallpaperCovered=wallpaper.covered();
+                controllerCovered=minimized||WallpaperHost::controllerCovered(glfwGetWin32Window(w));
+                nextVisibilityCheck=tick+std::chrono::milliseconds(200);
+                if(wasCovered&&!wallpaperCovered)valid=false;
+            }
+        }else {wallpaperCovered=controllerCovered=false;nextVisibilityCheck=Clock::time_point::min();}
+        if(pt.mode==0){const double oldUtc=s.utc;if(s.live)s.utc=nowUTC(); else if(s.animate)s.utc+=elapsed*s.timeSpeed;if(s.inertialCamera)camera.rebaseInertial(oldUtc,s.utc); s.cloudRotation=std::remainder(s.cloudRotation+s.cloudSpeed*elapsed*(s.animate?s.timeSpeed:1.0)/3600.0,360.0);}
         if(wallpaper.active()){
             auto in=wallpaper.input();const glm::dvec2 viewport(wallpaper.width(),wallpaper.height());
             if(in.dragging)camera.drag({in.before.x,in.before.y},{in.after.x,in.after.y},viewport);
-            if(in.wheel)camera.scroll(double(in.wheel)/WHEEL_DELTA,{in.pointer.x,in.pointer.y},viewport);
+            if(in.wheel){if(s.followISS)camera.setFov(camera.fovY*std::exp(-0.22*double(in.wheel)/WHEEL_DELTA));else camera.scroll(double(in.wheel)/WHEEL_DELTA,{in.pointer.x,in.pointer.y},viewport);}
+        }
+        if(pt.mode==0&&s.followISS){
+            if(!camera.freeFlight)s.followISS=false;
+            else camera.trackPosition(nav::issPosition(s.utc),s.inertialCamera);
         }
         auto capWallpaper=[&]{if(wallpaper.active()&&s.wallpaperFps>0){const auto period=std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1.0/s.wallpaperFps));std::this_thread::sleep_until(tick+period);}};
         auto updateWallpaper=[&](uint32_t width,uint32_t height){
@@ -987,13 +1327,16 @@ static int interactive(const fs::path& base,const fs::path& uiSmoke={},int smoke
             if(!wallpaper.present(wallpaperPixels.data(),int(width),int(height),[&](HDC dc,int w,int h){wallpaperOverlay.draw(dc,w,h,cities,places,camera,s);})){status=tr("壁纸合成失败：","Wallpaper composition failed: ")+wallpaper.error();std::ofstream(base/"wallpaper_debug.log",std::ios::app)<<status<<"\n";stopWallpaper();}
             else if(firstWallpaperFrame){std::ofstream(base/"wallpaper_debug.log",std::ios::app)<<"First wallpaper frame submitted: "<<width<<"x"<<height<<"\n";firstWallpaperFrame=false;}
         };
-        if(fw<=0||fh<=0||glfwGetWindowAttrib(w,GLFW_ICONIFIED)){
+        if(wallpaper.active()&&wallpaperCovered&&(minimized||controllerCovered)){
+            renderMs=0;valid=false;glfwWaitEventsTimeout(.15);continue;
+        }
+        if(minimized){
             if(wallpaper.active()){
                 const uint32_t rw=std::max(16,int(std::lround(wallpaper.width()*s.scale))),rh=std::max(16,int(std::lround(wallpaper.height()*s.scale)));
                 const bool changed=r.target(rw,rh);auto f=frameOf(camera,s);
                 r.render(f,displayOf(s),changed||!valid||std::memcmp(&previous,&f,sizeof(f))!=0,{},s.camera,false,false);
                 previous=f;valid=true;updateWallpaper(rw,rh);capWallpaper();
-            }else glfwWaitEventsTimeout(.1);
+            }else {renderMs=0;glfwWaitEventsTimeout(.15);}
             continue;
         }
         r.resizeWindow(fw,fh);
@@ -1008,10 +1351,10 @@ static int interactive(const fs::path& base,const fs::path& uiSmoke={},int smoke
         if(!io.WantTextInput && pt.mode==0){
             if(ImGui::IsKeyPressed(ImGuiKey_Escape,false)) dragging=false;
 
-            if(ImGui::IsKeyPressed(ImGuiKey_0,false)||ImGui::IsKeyPressed(ImGuiKey_Keypad0,false))camera.setFlightMode(0);
-            if(ImGui::IsKeyPressed(ImGuiKey_1,false)){if(wallpaper.active())camera.setSurfaceView(true);else camera.setFlightMode(1);}
-            if(!wallpaper.active()&&ImGui::IsKeyPressed(ImGuiKey_2,false))camera.setFlightMode(2);
-            if(!wallpaper.active()&&ImGui::IsKeyPressed(ImGuiKey_3,false))camera.setFlightMode(3);
+            if(ImGui::IsKeyPressed(ImGuiKey_0,false)||ImGui::IsKeyPressed(ImGuiKey_Keypad0,false)){s.followISS=false;camera.setFlightMode(0);}
+            if(ImGui::IsKeyPressed(ImGuiKey_1,false)){s.followISS=false;if(wallpaper.active())camera.setSurfaceView(true);else camera.setFlightMode(1);}
+            if(ImGui::IsKeyPressed(ImGuiKey_2,false)){if(wallpaper.active()){s.followISS=true;goToISS(camera,s.utc);}else{s.followISS=false;camera.setFlightMode(2);}}
+            if(!wallpaper.active()&&ImGui::IsKeyPressed(ImGuiKey_3,false)){s.followISS=false;camera.setFlightMode(3);}if(!wallpaper.active()&&ImGui::IsKeyPressed(ImGuiKey_4,false)){s.followISS=true;goToISS(camera,s.utc);}
             if(ImGui::IsKeyPressed(ImGuiKey_End,false))camera.rectify();
             if(ImGui::IsKeyPressed(ImGuiKey_X,false))camera.stop();
             if(!wallpaper.active())camera.roll((double(ImGui::IsKeyDown(ImGuiKey_Q))-double(ImGui::IsKeyDown(ImGuiKey_E)))*dt*1.4);
@@ -1076,7 +1419,7 @@ static int interactive(const fs::path& base,const fs::path& uiSmoke={},int smoke
             ImGui::BeginDisabled(pt.mode==1);
             capture=ImGui::Button(tr("保存 PNG","Save PNG"),ImVec2(pair,0));ImGui::SameLine();
             saveHDR=ImGui::Button(tr("保存 HDR","Save HDR"),ImVec2(-1,0));ImGui::EndDisabled();
-            ImGui::TextDisabled("%.2f ms / %.0f FPS",renderMs,io.Framerate);
+            if(wallpaper.active()&&wallpaperCovered)ImGui::TextDisabled("%s",tr("壁纸渲染已暂停","Wallpaper rendering paused"));else ImGui::TextDisabled("%.2f ms / %.0f FPS",renderMs,io.Framerate);
             ImGui::BeginDisabled(pt.mode==1);
             if(ImGui::Button(tr("重启程序","Restart application"),ImVec2(-1,0)))restartRequested=true;
             ImGui::EndDisabled();
@@ -1087,10 +1430,19 @@ static int interactive(const fs::path& base,const fs::path& uiSmoke={},int smoke
         if(restartRequested||exitRequested){
             const bool wasWallpaper=wallpaper.active();
             ImGui::End();ImGui::PopStyleVar();ImGui::EndFrame();
-            if(wasWallpaper)wallpaper.leave();
+            persistSession();if(wasWallpaper)wallpaper.leave();
             return exitRequested?0:(wasWallpaper?restartWallpaper:restartNormal);
         }
         if(wallpaper.active()){
+            if(s.followISS){if(!camera.freeFlight)s.followISS=false;else camera.trackPosition(nav::issPosition(s.utc),s.inertialCamera);}
+            if(wallpaperCovered&&!capture&&!saveHDR){
+                ImGui::End();ImGui::PopStyleVar();ImGui::Render();
+                // Settings remain responsive; no scene dispatch or wallpaper readback.
+                r.render(frameOf(camera,s),displayOf(s),false,{},s.camera,false,true,false);
+                renderMs=0;valid=false;
+                if(startWallpaper)stopWallpaper();else if(hideController&&wallpaper.active())glfwIconifyWindow(w);
+                glfwWaitEventsTimeout(.066);continue;
+            }
             const uint32_t rw=std::max(16,int(std::lround(wallpaper.width()*s.scale))),rh=std::max(16,int(std::lround(wallpaper.height()*s.scale)));
             const bool changed=r.target(rw,rh);auto f=frameOf(camera,s);
             const bool refresh=changed||!valid||std::memcmp(&previous,&f,sizeof(f))!=0;
@@ -1111,6 +1463,7 @@ static int interactive(const fs::path& base,const fs::path& uiSmoke={},int smoke
         if(pt.mode!=0){rw=uint32_t(pt.width);rh=uint32_t(pt.height);}
         if(wallpaper.active()){rw=std::max(16,int(std::lround(wallpaper.width()*s.scale)));rh=std::max(16,int(std::lround(wallpaper.height()*s.scale)));}
         bool changed=r.target(rw,rh);
+        if((pt.mode==0||(pt.mode==1&&!pt.prepared))&&s.followISS){if(!camera.freeFlight)s.followISS=false;else camera.trackPosition(nav::issPosition(s.utc),s.inertialCamera);}
         if(pt.mode==1 && !pt.prepared){pt.frame=frameOf(camera,s);pt.settings=s;camera.stop();}
         ImVec2 top=ImGui::GetCursorScreenPos();
         ImVec2 imageSize=available;
@@ -1125,13 +1478,13 @@ static int interactive(const fs::path& base,const fs::path& uiSmoke={},int smoke
         if(pt.mode!=0)dragging=false;
         if(!ImGui::IsMouseDown(0)&&!ImGui::IsMouseDown(1))dragging=false;
         if(dragging){camera.drag(prevMouse,pos,viewport);prevMouse=pos;}
-        if(pt.mode==0 && hovered&&io.MouseWheel!=0)camera.scroll(io.MouseWheel,pos,viewport);
-        if(pt.mode==0 && !io.WantTextInput&&(hovered||dragging||!showPanel)){
+        if(pt.mode==0 && hovered&&io.MouseWheel!=0){if(s.followISS)camera.setFov(camera.fovY*std::exp(-0.22*io.MouseWheel));else camera.scroll(io.MouseWheel,pos,viewport);}
+        if(pt.mode==0 && !s.followISS && !io.WantTextInput&&(hovered||dragging||!showPanel)){
             auto axis=[](ImGuiKey p,ImGuiKey n){return double(ImGui::IsKeyDown(p))-double(ImGui::IsKeyDown(n));};
 
             camera.move(dt,axis(ImGuiKey_D,ImGuiKey_A),axis(ImGuiKey_W,ImGuiKey_S),axis(ImGuiKey_R,ImGuiKey_F),io.KeyShift?4.0:1.0);
-        }else if(pt.mode==0 && camera.freeFlight)camera.move(dt,0,0,0);
-        if(!wallpaper.active()&&pt.mode==0 && s.showCities)drawCities(cities,places,camera,top,available,s);
+        }else if(pt.mode==0 && camera.freeFlight&&!s.followISS)camera.move(dt,0,0,0);
+        if(pt.mode==0)camera.applyHorizonLock();if(!wallpaper.active()&&pt.mode==0&&s.showISSOrbit)drawISSOrbit(camera,top,available,s.utc);if(!wallpaper.active()&&pt.mode==0 && s.showCities)drawCities(cities,places,camera,top,available,s);if(!wallpaper.active()&&pt.mode==0&&(s.showISS||s.showISSOrbit)&&!s.followISS)drawISS(camera,top,available,s.utc);
         ImGui::EndChild();ImGui::PopStyleVar();ImGui::End();ImGui::PopStyleVar();
         auto f=frameOf(camera,s);
         const bool refresh=changed||!valid||std::memcmp(&previous,&f,sizeof(f))!=0;
@@ -1185,7 +1538,7 @@ static int interactive(const fs::path& base,const fs::path& uiSmoke={},int smoke
         if(wallpaper.active())updateWallpaper(rw,rh);
         if(startWallpaper&&pt.mode==0&&!fullscreen){
             if(wallpaper.active()){wallpaper.leave();r.setAsynchronousPresent(false);}
-            else if(wallpaper.enter(glfwGetWin32Window(w))){dragging=false;camera.setFlightMode(0);camera.stop();showPanel=true;r.setAsynchronousPresent(true);dockController();firstWallpaperFrame=true;std::ofstream(base/"wallpaper_debug.log")<<"Entered wallpaper layer "<<wallpaper.width()<<"x"<<wallpaper.height()<<"\n";}
+            else if(wallpaper.enter(glfwGetWin32Window(w))){dragging=false;if(!s.followISS&&!camera.surfaceView())camera.setFlightMode(0);camera.stop();showPanel=true;r.setAsynchronousPresent(true);dockController();firstWallpaperFrame=true;std::ofstream(base/"wallpaper_debug.log")<<"Entered wallpaper layer "<<wallpaper.width()<<"x"<<wallpaper.height()<<"\n";}
             else {status=tr("无法进入壁纸模式：","Wallpaper unavailable: ")+wallpaper.error();std::ofstream(base/"wallpaper_debug.log")<<status<<"\n";}
         }
         if(changeFullscreen&&!wallpaper.active()){
@@ -1209,6 +1562,7 @@ static int interactive(const fs::path& base,const fs::path& uiSmoke={},int smoke
         }
         capWallpaper();
     }
+    persistSession();
     return 0;
 }
 int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int) {
@@ -1223,6 +1577,22 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int) {
         if(!argv)throw std::runtime_error("Command line error");
         std::vector<std::wstring> args(argv,argv+argc);LocalFree(argv);
         cli=args.size()>1;
+        if(args.size()==2&&args[1]==L"--settings-probe")return sessionProbe(base)?0:1;
+        if(args.size()==2&&args[1]==L"--iss-orbit-probe"){
+            int past=0,future=0;bool valid=true;
+            for(double lon:{0.,90.,180.,-90.}){
+                nav::Camera camera;camera.reset(lon,24,15000);camera.setOrthographic(true);camera.setOrthoHalfHeight(9000);
+                auto strokes=issOrbitStrokes(camera,{1200.,800.},nav::issEpoch);
+                for(auto stroke:strokes){if(stroke.past)++past;else ++future;valid=valid&&stroke.a.x>=0&&stroke.a.x<=1200&&stroke.a.y>=0&&stroke.a.y<=800&&stroke.b.x>=0&&stroke.b.x<=1200&&stroke.b.y>=0&&stroke.b.y<=800;}
+            }
+            const double gap=glm::distance(nav::issOrbitPoint(nav::issEpoch,-.5),nav::issOrbitPoint(nav::issEpoch,.5));
+            std::ofstream log(base/"iss-orbit-probe.log");log<<"Past solid strokes: "<<past<<"\nFuture dashed strokes: "<<future<<"\nOrbit closed gap km: "<<gap<<"\n";
+            return past>0&&future>0&&valid&&gap<1e-7?0:1;
+        }
+        if(args.size()==2&&args[1]==L"--iss-refresh-probe"){
+            auto r=iss::fetch(base);std::ofstream out(base/"iss-refresh.log");
+            out<<r.status<<"\n";if(r.ok){nav::issElements=r.elements;out<<std::setprecision(15)<<r.elements.epoch<<" "<<r.elements.meanMotion<<" "<<r.elements.inclination<<"\n";}return r.ok?0:1;
+        }
         if(args.size()==2&&args[1]==L"--live-cloud-probe"){
             auto result=std::async(std::launch::async,[base]{return livecloud::fetch(base,true);}).get();
             std::ofstream log(base/"live_cloud_probe.log");

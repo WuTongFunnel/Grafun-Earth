@@ -1,1 +1,1 @@
-Copy assets/ from the Windows release ZIP into this directory before building the runtime.
+Extract assets/ from the current Windows release archive into this directory before compiling. The large textures, geographic index, moon height map and optical LUTs are distributed in the release archive; source notes remain here.

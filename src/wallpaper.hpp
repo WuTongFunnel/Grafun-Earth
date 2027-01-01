@@ -5,6 +5,8 @@
 #include <cstring>
 #include <string>
 #include <oleacc.h>
+#include <dwmapi.h>
+#pragma comment(lib,"dwmapi.lib")
 #include <functional>
 
 class WallpaperHost {
@@ -131,6 +133,40 @@ public:
     RECT screen()const{return screen_;}
     int width()const{return screen_.right-screen_.left;}
     int height()const{return screen_.bottom-screen_.top;}
+    // Conservatively subtract opaque windows above the target.
+    static bool coveredByOpaqueWindows(const RECT& area,HWND target){
+        if(!target||area.right<=area.left||area.bottom<=area.top)return false;
+        HRGN remaining=CreateRectRgnIndirect(&area), cover=CreateRectRgn(0,0,0,0);
+        if(!remaining||!cover){if(remaining)DeleteObject(remaining);if(cover)DeleteObject(cover);return false;}
+        bool covered=false;unsigned count=0;
+        for(HWND h=GetTopWindow(nullptr);h&&h!=target&&count++<4096;h=GetWindow(h,GW_HWNDNEXT)){
+            if(!IsWindowVisible(h)||IsIconic(h))continue;
+            if(GetWindowLongPtrW(h,GWL_EXSTYLE)&(WS_EX_LAYERED|WS_EX_TRANSPARENT))continue;
+            DWORD cloaked=0;
+            if(FAILED(DwmGetWindowAttribute(h,DWMWA_CLOAKED,&cloaked,sizeof(cloaked)))||cloaked)continue;
+            wchar_t cls[64]{};GetClassNameW(h,cls,64);
+            if(wcscmp(cls,L"Progman")==0||wcscmp(cls,L"WorkerW")==0)continue;
+            RECT rect{};
+            if(FAILED(DwmGetWindowAttribute(h,DWMWA_EXTENDED_FRAME_BOUNDS,&rect,sizeof(rect)))&&!GetWindowRect(h,&rect))continue;
+            RECT overlap{};if(!IntersectRect(&overlap,&rect,&area))continue;
+            SetRectRgn(cover,overlap.left,overlap.top,overlap.right,overlap.bottom);
+            if(CombineRgn(remaining,remaining,cover,RGN_DIFF)==NULLREGION){covered=true;break;}
+        }
+        DeleteObject(cover);DeleteObject(remaining);return covered;
+    }
+    bool covered()const{
+        if(!alive())return false;
+        RECT area=screen_;
+        POINT center{(area.left+area.right)/2,(area.top+area.bottom)/2};
+        MONITORINFO mi{sizeof(MONITORINFO)};
+        if(GetMonitorInfoW(MonitorFromPoint(center,MONITOR_DEFAULTTONEAREST),&mi))area=mi.rcWork;
+        return coveredByOpaqueWindows(area,GetAncestor(host_,GA_ROOT));
+    }
+    static bool controllerCovered(HWND h){
+        RECT area{};if(!IsWindowVisible(h)||IsIconic(h)||!GetWindowRect(h,&area))return true;
+        DwmGetWindowAttribute(h,DWMWA_EXTENDED_FRAME_BOUNDS,&area,sizeof(area));
+        return coveredByOpaqueWindows(area,h);
+    }
     bool enter(HWND controller,bool probe=false){
         probe_=probe;error_.clear();
         if(active()||!IsWindow(controller))return fail("controller HWND");

@@ -2,6 +2,7 @@
 #extension GL_GOOGLE_include_directive : require
 #include "frame.glsl"
 #include "camera_post.glsl"
+#include "lens_glow.glsl"
 shared uint groups[64], planets[64];
 void main() {
     uint lane=gl_LocalInvocationIndex;
@@ -14,7 +15,9 @@ void main() {
         int phase=(pc.quality.y+pattern)&3;
         ivec2 pos=base+min(ivec2(phase&1,(phase>>1)&1),extent-1);
         vec4 sampleValue=imageLoad(hdrImage,pos);
-        vec3 rgb=max(sampleValue.rgb,vec3(0));
+                // Meter the same linear optical halo added in display.comp. Preserve
+        // the scene/planet mask, then apply the exposure only once in display.
+        vec3 rgb=max(sampleValue.rgb,vec3(0))+gfCameraHalo((vec2(pos)+0.5)/vec2(size));
         float Y=dot(rgb,vec3(0.2126,0.7152,0.0722));
         vec2 range=gfMeterRange();
         float l=log2(max(Y,1e-20));
