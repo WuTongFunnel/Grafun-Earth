@@ -13,7 +13,7 @@
 struct CityLabel {
     glm::dvec3 n{};
     int population=0,capital=0,world=0,level=0,admin=0;
-    std::string name,englishName;
+    std::string name,englishName,timeZone;
     const std::string& label(bool english)const{return english&&!englishName.empty()?englishName:name;}
 };
 
@@ -90,7 +90,7 @@ public:
         if(tier<0){if(keyLevel!=-1){active.clear();visible.clear();filterRadius=-1.0;keyLevel=-1;readBytes=0;}return visible;}
         double theta=camera.orthographic()?std::asin(std::clamp(half*std::hypot(1.0,viewportWidth/viewportHeight)/nav::radiusKm,0.0,1.0))
             :std::acos(std::clamp(nav::radiusKm/(nav::radiusKm+camera.altitude()),0.0,1.0));
-        if(!camera.orthographic()&&!camera.freeFlight){
+        if(!camera.orthographic()&&!camera.freeFlight&&!camera.surfaceView()){
             // The map camera points at the planet center. Its diagonal
             // ray bounds the exact visible surface cap when all corners hit.
             const double r=nav::radiusKm+camera.altitude();

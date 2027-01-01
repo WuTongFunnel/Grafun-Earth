@@ -10,4 +10,4 @@ Grafun-Earth's original application and shader source code is licensed under MIT
 - **GLFW**, **GLM**, **Dear ImGui**, **volk**, **Vulkan-Headers** — upstream license texts are in `vendor/`. Redistribution preserves those notices. Build tools, drivers, and Node.js are not included in the application license.
 
 Detailed bundled dataset attribution is in the asset directory's `*_sources.txt` and `Clouds_source.txt`. The aurora and atmosphere are rendering simulations and are not real-time weather or space-weather data.
-
+- **Live Cloud Maps (matteason)** — near-real-time 8K grayscale cloud coverage (EUMETSAT satellite data), fetched on demand from https://clouds.matteason.co.uk/images/8192x4096/clouds.jpg ; source and limitations: https://github.com/matteason/live-cloud-maps . Contains modified EUMETSAT data. The feed is checked every 30 minutes, generally publishes every three hours, and may contain mirrored polar areas or missing coverage. Cached downloaded imagery is not included in this release archive.

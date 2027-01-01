@@ -1,8 +1,13 @@
 #include "renderer.hpp"
 #include "navigation.hpp"
 #include "places.hpp"
+#include "live_clouds.hpp"
 #include <windows.h>
 #include <GLFW/glfw3.h>
+#define GLFW_EXPOSE_NATIVE_WIN32
+#include <GLFW/glfw3native.h>
+#include "wallpaper.hpp"
+#include <thread>
 #include <imgui.h>
 #include <imgui_impl_glfw.h>
 #include <imgui_impl_vulkan.h>
@@ -22,6 +27,9 @@
 #include <vector>
 #include <algorithm>
 #include <locale>
+#include <unordered_map>
+#include <cctype>
+#include <cfloat>
 
 namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
@@ -54,20 +62,123 @@ static fs::path exeFolder() {
     if(!n || n == p.size()) throw std::runtime_error("Cannot locate executable");
     return fs::path(std::wstring(p.data(),n)).parent_path();
 }
+// One desktop instance per Windows session, including all copies of Grafun Earth.
+class InstanceGuard {
+    HANDLE mutex_=nullptr,event_=nullptr;
+    bool owned_=false;
+public:
+    explicit InstanceGuard(const wchar_t* mutexName=L"Local\\GrafunEarth.Instance.v1",const wchar_t* eventName=L"Local\\GrafunEarth.Activate.v1"){
+        mutex_=CreateMutexW(nullptr,FALSE,mutexName);
+        if(!mutex_)throw std::runtime_error("Cannot create instance mutex");
+        const DWORD result=WaitForSingleObject(mutex_,0);
+        owned_=result==WAIT_OBJECT_0||result==WAIT_ABANDONED;
+        if(owned_)event_=CreateEventW(nullptr,FALSE,FALSE,eventName);
+        else {HANDLE existing=OpenEventW(EVENT_MODIFY_STATE,FALSE,eventName);if(existing){SetEvent(existing);CloseHandle(existing);}}
+    }
+    InstanceGuard(const InstanceGuard&)=delete;
+    InstanceGuard& operator=(const InstanceGuard&)=delete;
+    ~InstanceGuard(){release();}
+    bool owned()const{return owned_;}
+    bool activationRequested()const{return event_&&WaitForSingleObject(event_,0)==WAIT_OBJECT_0;}
+    void release(){
+        if(event_){CloseHandle(event_);event_=nullptr;}
+        if(mutex_){if(owned_)ReleaseMutex(mutex_);CloseHandle(mutex_);mutex_=nullptr;}
+        owned_=false;
+    }
+};
+static constexpr int restartNormal=42,restartWallpaper=43;
+static bool launchRestart(const fs::path& base,bool wallpaper){
+    const auto exe=base/L"GrafunEarth.exe";
+    std::wstring command=L"\""+exe.wstring()+L"\"";
+    if(wallpaper)command+=L" --restart-wallpaper";
+    STARTUPINFOW startup{};startup.cb=sizeof(startup);
+    PROCESS_INFORMATION process{};
+    if(!CreateProcessW(exe.c_str(),command.data(),nullptr,nullptr,FALSE,0,nullptr,base.c_str(),&startup,&process))return false;
+    CloseHandle(process.hThread);CloseHandle(process.hProcess);return true;
+}
 struct Settings {
     double utc = nowUTC();
     bool live = false, animate = false, disk = true, channelKnee = true;
+    bool inertialCamera = false;
     float timeSpeed = 600.0f, exposure = 0.50f, knee = 0.75f, manualEV=1.4f;
     CameraOptions camera;
     float bloomIntensity=0.04f;
     float cityLight=1.0f;
     bool showCities=true;
-    bool cityScatter=true,clouds=true,aurora=true;
+    bool cityScatter=true,cityMultiScatter=true,cityCloudLighting=true,clouds=true,aurora=true;
+    bool liveClouds=true,cloudLiveActive=false,cloudRefresh=false,cloudFetching=false;
+    std::time_t cloudReceived=0;std::string cloudStatus;
     float cloudSpeed=1.0f,auroraGain=1.0f;
     double cloudRotation=0.0;
-    float galaxy = 1.0f, glow=1.0f, alpha=0.035f, scale=1.0f;
+    float galaxy = 1.0f, glow=1.0f, alpha=0.0875f, scale=1.0f;
+    int wallpaperFps=30;bool wallpaperClock=true,clockPrefix=true,majorOnly=false,majorCityTime=false,majorCityOffset=false,surfaceClock=true;
+    int clockMode=0,clockOffsetMinutes=480,clockCity=-1;
     int steps=32,cityDirections=31,sunSamples=12;
 };
+// City metadata is from the local Natural Earth dataset. Windows zone IDs
+// use the machine's dynamic timezone rules (including daylight saving).
+static bool majorCity(const CityLabel& c){return c.capital||c.world||c.population>=1000000;}
+static int cityFontTier(const CityLabel& c,bool major){return major?0:std::clamp(c.level+1,1,3);}
+static constexpr float cityFontScale[4]={1.0f,0.70f,0.55f,0.45f};
+static std::wstring fromUtf8(const std::string& s){
+    const int n=MultiByteToWideChar(CP_UTF8,0,s.data(),int(s.size()),nullptr,0);
+    if(n<=0)return {};std::wstring w(size_t(n),L'\0');MultiByteToWideChar(CP_UTF8,0,s.data(),int(s.size()),w.data(),n);return w;
+}
+struct ZoneTime{std::tm tm{};int offset=0;bool valid=false;};
+static ZoneTime fixedTime(std::time_t stamp,int minutes){
+    ZoneTime r;auto shifted=stamp+minutes*60;r.valid=gmtime_s(&r.tm,&shifted)==0;r.offset=minutes;return r;
+}
+static ZoneTime localClockTime(std::time_t stamp){
+    ZoneTime r;r.valid=localtime_s(&r.tm,&stamp)==0;if(r.valid){auto copy=r.tm;auto asUtc=_mkgmtime64(&copy);r.offset=int((asUtc-stamp)/60);}return r;
+}
+static ZoneTime cityClockTime(std::time_t stamp,const std::string& zone){
+    if(zone.empty())return {};
+    static const auto zones=[](){std::unordered_map<std::wstring,DYNAMIC_TIME_ZONE_INFORMATION> out;
+        for(DWORD i=0;;++i){DYNAMIC_TIME_ZONE_INFORMATION z{};const auto state=EnumDynamicTimeZoneInformation(i,&z);if(state!=ERROR_SUCCESS)break;out.emplace(z.TimeZoneKeyName,z);}return out;}();
+    // Reuse conversions for all labels in one simulated minute.
+    static std::unordered_map<std::string,ZoneTime> cached;
+    if(cached.size()>4096)cached.clear();
+    const auto key=zone+"|"+std::to_string(stamp/60);
+    const auto it=cached.find(key);if(it!=cached.end()){auto r=it->second;r.tm.tm_sec=int(stamp%60);return r;}
+    ZoneTime result;std::tm utc{};if(gmtime_s(&utc,&stamp)!=0)return result;
+    auto itz=zones.find(fromUtf8(zone));if(itz==zones.end())return result;
+    SYSTEMTIME u{},l{};u.wYear=WORD(utc.tm_year+1900);u.wMonth=WORD(utc.tm_mon+1);u.wDay=WORD(utc.tm_mday);u.wHour=WORD(utc.tm_hour);u.wMinute=WORD(utc.tm_min);u.wSecond=WORD(utc.tm_sec);
+    if(!SystemTimeToTzSpecificLocalTimeEx(&itz->second,&u,&l))return result;
+    result.tm.tm_year=l.wYear-1900;result.tm.tm_mon=l.wMonth-1;result.tm.tm_mday=l.wDay;result.tm.tm_wday=l.wDayOfWeek;result.tm.tm_hour=l.wHour;result.tm.tm_min=l.wMinute;result.tm.tm_sec=l.wSecond;
+    auto copy=result.tm;result.offset=int((_mkgmtime64(&copy)-stamp)/60);result.valid=true;cached[key]=result;return result;
+}
+static std::string offsetLabel(int minutes){
+    const int a=std::abs(minutes);std::string out="UTC";out+=minutes<0?"-":"+";out+=std::to_string(a/60);
+    if(a%60){char s[8]{};std::snprintf(s,sizeof(s),":%02d",a%60);out+=s;}return out;
+}
+static ZoneTime wallpaperClockTime(const Settings& settings,const std::vector<CityLabel>& cities,std::string& prefix){
+    // Use the exact UTC time used by the atmosphere and map labels, including manual scrubbing.
+    const auto stamp=static_cast<std::time_t>(settings.utc);
+    ZoneTime zoned=localClockTime(stamp);
+    if(!zoned.valid)zoned=fixedTime(stamp,0);
+    prefix=offsetLabel(zoned.offset);
+    if(settings.clockMode==1){zoned=fixedTime(stamp,settings.clockOffsetMinutes);prefix=offsetLabel(zoned.offset);}
+    else if(settings.clockMode==2&&settings.clockCity>=0&&settings.clockCity<int(cities.size())){
+        const auto& c=cities[settings.clockCity];auto t=cityClockTime(stamp,c.timeZone);
+        if(t.valid){zoned=t;prefix=c.label(languageEnglish);}
+    }
+    return zoned;
+}
+static std::string relativeHours(int minutes){
+    const int a=std::abs(minutes);
+    std::string h=std::to_string(a/60);
+    if(a%60){char fraction[8]{};std::snprintf(fraction,sizeof(fraction),"%02d",int(std::lround((a%60)*100.0/60.0)));std::string f=fraction;while(!f.empty()&&f.back()=='0')f.pop_back();h+="."+f;}
+    return std::string("(")+(minutes<0?"-":minutes>0?"+":"")+h+"h)";
+}
+static std::string mapCityOffset(const CityLabel& c,bool enabled,double renderUtc,int referenceOffset){
+    if(!enabled)return {};
+    const auto t=cityClockTime(static_cast<std::time_t>(renderUtc),c.timeZone);
+    return t.valid?relativeHours(t.offset-referenceOffset):std::string{};
+}
+static std::string mapCityTimeSuffix(const CityLabel& c,bool withTime,double renderUtc){
+    if(withTime){const auto t=cityClockTime(static_cast<std::time_t>(renderUtc),c.timeZone);if(t.valid){char hhmm[12]{};std::snprintf(hhmm,sizeof(hhmm)," %02d:%02d",t.tm.tm_hour,t.tm.tm_min);return hhmm;}}
+    return {};
+}
 static Frame frameOf(const nav::Camera& camera,const Settings& s) {
     Frame f{};
     f.eye=glm::vec4(glm::vec3(camera.position()),float(camera.orthographic()?-camera.orthoHalfHeight():std::tan(glm::radians(camera.fovY)*0.5)));
@@ -75,12 +186,12 @@ static Frame frameOf(const nav::Camera& camera,const Settings& s) {
     f.right=glm::vec4(glm::vec3(camera.right()),s.galaxy);
     f.up=glm::vec4(glm::vec3(camera.up()),s.glow);
     f.sun=glm::vec4(glm::vec3(nav::sunDirection(s.utc)),s.alpha);
-    f.quality=glm::ivec4((s.cityScatter?1:0)|(s.clouds?0:2),(s.cityScatter?s.cityDirections:0),s.steps,s.disk?s.sunSamples:0);
+    f.quality=glm::ivec4((s.cityScatter?1:0)|(s.clouds?0:2)|(s.cityScatter&&s.cityMultiScatter?4:0)|(s.clouds&&s.cityCloudLighting?8:0),(s.cityScatter?s.cityDirections:0),s.steps,s.disk?s.sunSamples:0);
     auto lunar=glm::vec4(glm::vec3(glm::normalize(nav::moonPosition(s.utc)-camera.position())),float(nav::moonIrradiance(s.utc)));
     std::memcpy(&f.pass,&lunar,sizeof(lunar));
     auto q=glm::normalize(glm::quat_cast(nav::skyBasis(s.utc)));
     f.skyRotation=glm::vec4(float(q.x),float(q.y),float(q.z),float(q.w));
-    f.environment=glm::vec4(s.clouds?float(glm::radians(std::remainder(s.cloudRotation,360.0))):0.0f,s.aurora?s.auroraGain:0.0f,float(std::remainder(s.utc*0.0004,6.283185307179586)),0.0f);
+    f.environment=glm::vec4(s.clouds&&!s.cloudLiveActive?float(glm::radians(std::remainder(s.cloudRotation,360.0))):0.0f,s.aurora?s.auroraGain:0.0f,float(std::remainder(s.utc*0.0004,6.283185307179586)),0.0f);
     return f;
 }
 static glm::vec4 displayOf(const Settings& s) {
@@ -98,7 +209,8 @@ static void section(const char* label){
 static float halfWidth(){
     return std::max(1.0f,(ImGui::GetContentRegionAvail().x-ImGui::GetStyle().ItemSpacing.x)*0.5f);
 }
-static void timePanel(Settings& s) {
+static void timePanel(Settings& s,nav::Camera& camera) {
+    const double oldUtc=s.utc;
     section(tr("时间控制","Time controls"));
     ImGui::TextColored(ImVec4(.60f,.82f,1,1),"%s",utcLabel(s.utc).c_str());
     if(ImGui::Checkbox(tr("实时 UTC","Live UTC"),&s.live)&&s.live)s.animate=false;
@@ -130,14 +242,27 @@ static void timePanel(Settings& s) {
     if(ImGui::Button(tr("-1 小时","-1 hour"),ImVec2(pair,0))){s.utc-=3600;s.live=s.animate=false;}
     ImGui::SameLine();
     if(ImGui::Button(tr("+1 小时","+1 hour"),ImVec2(-1,0))){s.utc+=3600;s.live=s.animate=false;}
+    if(s.inertialCamera)camera.rebaseInertial(oldUtc,s.utc);
 }
-static void cameraPanel(nav::Camera& c,Settings& s,bool fullscreen,bool& changeFullscreen) {
+static void cameraPanel(nav::Camera& c,Settings& s,bool fullscreen,bool& changeFullscreen,bool& startWallpaper,bool wallpaperActive,bool& hideController,const std::vector<CityLabel>& cities) {
     section(tr("移动模式","Navigation mode"));
-    const char* movement[]={tr("地图模式 (0)","Map mode (0)"),tr("自由飞行 (1)","Free flight (1)"),tr("飞船惯性 (2)","Spacecraft inertia (2)"),tr("飞机惯性 (3)","Aircraft inertia (3)")};
-    int flightMode=c.flightMode();
-    ImGui::SetNextItemWidth(-1);
-    if(ImGui::Combo("##navigationMode",&flightMode,movement,4))c.setFlightMode(flightMode);
-    if(c.freeFlight){
+    if(wallpaperActive){
+        const char* movement[]={tr("地图模式","Map mode"),tr("地表视角","Surface view")};
+        int view=c.surfaceView()?1:0;ImGui::SetNextItemWidth(-1);
+        if(ImGui::Combo("##navigationMode",&view,movement,2))c.setSurfaceView(view==1);
+    }else{
+        const char* movement[]={tr("地图模式 (0)","Map mode (0)"),tr("自由飞行 (1)","Free flight (1)"),tr("飞船惯性 (2)","Spacecraft inertia (2)"),tr("飞机惯性 (3)","Aircraft inertia (3)")};
+        int flightMode=c.flightMode();ImGui::SetNextItemWidth(-1);
+        if(ImGui::Combo("##navigationMode",&flightMode,movement,4))c.setFlightMode(flightMode);
+    }
+    ImGui::BeginDisabled(c.surfaceView());
+    ImGui::Checkbox(tr("惯性参考系（不跟随地球自转）","Inertial frame (Earth rotates)"),&s.inertialCamera);
+    ImGui::EndDisabled();
+    if(s.inertialCamera&&!c.surfaceView())ImGui::TextWrapped(tr("时间流动时相机相对宇宙保持固定，地球自行旋转。","As time advances, the camera stays fixed relative to space as Earth spins."));
+    if(c.surfaceView()){
+        ImGui::TextWrapped(tr("地表位置固定，拖动转动视角，滚轮调节高度。地平线始终对齐。","Fixed surface location. Drag to look around, scroll to change altitude. Horizon stays level."));
+        if(ImGui::Button(tr("地平线归正","Level horizon"),ImVec2(-1,0)))c.level();
+    }else if(c.freeFlight){
         float speed=float(c.speed);
         ImGui::TextDisabled(tr("飞行速度","Flight speed"));
         ImGui::SetNextItemWidth(-1);
@@ -154,47 +279,98 @@ static void cameraPanel(nav::Camera& c,Settings& s,bool fullscreen,bool& changeF
         if(ImGui::Combo("##projection",&type,projections,2))c.setOrthographic(type==1);
         if(ImGui::Button(tr("北向上","North up"),ImVec2(-1,0)))c.rectify();
     }
-    if(ImGui::Button(fullscreen?tr("退出全屏 [F11]","Exit fullscreen [F11]"):tr("全屏模式 [F11]","Fullscreen [F11]"),ImVec2(-1,0)))changeFullscreen=true;
+    ImGui::BeginDisabled(wallpaperActive);if(ImGui::Button(fullscreen?tr("退出全屏 [F11]","Exit fullscreen [F11]"):tr("全屏模式 [F11]","Fullscreen [F11]"),ImVec2(-1,0)))changeFullscreen=true;ImGui::EndDisabled();
+    section(tr("桌面壁纸","Live wallpaper"));
+    const int limits[]={30,60,180,0};int selected=0;for(int i=0;i<4;++i)if(s.wallpaperFps==limits[i])selected=i;
+    const char* choices[]={"30 FPS","60 FPS","180 FPS",tr("无限制","Unlimited")};
+    ImGui::SetNextItemWidth(-1);if(ImGui::Combo("##wallpaperFps",&selected,choices,4))s.wallpaperFps=limits[selected];
+    ImGui::BeginDisabled(fullscreen);if(ImGui::Button(wallpaperActive?tr("退出动态桌面壁纸","Stop live wallpaper"):tr("启用动态桌面壁纸","Start live wallpaper"),ImVec2(-1,0)))startWallpaper=true;ImGui::EndDisabled();
+    ImGui::Checkbox(tr("桌面时钟","Wallpaper clock"),&s.wallpaperClock);
+    ImGui::Checkbox(tr("地表太阳时","Surface solar time"),&s.surfaceClock);
+    if(s.wallpaperClock){
+        ImGui::Checkbox(tr("显示时区或城市前缀","Show zone or city prefix"),&s.clockPrefix);
+        const char* modes[]={tr("系统当地时间","System local time"),tr("指定 UTC 时区","Choose UTC zone"),tr("选择城市","Choose city")};
+        ImGui::SetNextItemWidth(-1);ImGui::Combo("##clockMode",&s.clockMode,modes,3);
+        if(s.clockMode==1){std::string zone=offsetLabel(s.clockOffsetMinutes);if(ImGui::BeginCombo("##utcZone",zone.c_str())){
+            for(int m=-720;m<=840;m+=15){auto name=offsetLabel(m);if(ImGui::Selectable(name.c_str(),s.clockOffsetMinutes==m))s.clockOffsetMinutes=m;}ImGui::EndCombo();}}
+        if(s.clockMode==2){
+            if(s.clockCity<0||s.clockCity>=int(cities.size())||cities[s.clockCity].timeZone.empty()){
+                for(int i=0;i<int(cities.size());++i)if(cities[i].englishName=="Beijing"&&!cities[i].timeZone.empty()){s.clockCity=i;break;}
+            }
+            static char citySearch[96]{};auto current=s.clockCity>=0&&s.clockCity<int(cities.size())?cities[s.clockCity].label(languageEnglish):std::string(tr("选择","Select"));
+            if(ImGui::BeginCombo("##clockCity",current.c_str())){
+                ImGui::InputTextWithHint("##citySearch",tr("搜索城市 / English","Search city / English"),citySearch,sizeof(citySearch));
+                auto lower=[](std::string v){for(char& x:v)if(static_cast<unsigned char>(x)<128)x=char(std::tolower(static_cast<unsigned char>(x)));return v;};
+                auto needle=lower(citySearch);
+                for(int i=0;i<int(cities.size());++i){const auto& c=cities[i];if(!majorCity(c)||c.timeZone.empty())continue;auto name=c.label(languageEnglish);
+                    if(!needle.empty()&&lower(c.name).find(needle)==std::string::npos&&lower(c.englishName).find(needle)==std::string::npos)continue;
+                    ImGui::PushID(i);if(ImGui::Selectable(name.c_str(),s.clockCity==i))s.clockCity=i;ImGui::PopID();}
+                ImGui::EndCombo();
+            }
+        }
+    }
+    ImGui::TextWrapped(tr("右侧设置窗可独立最小化；桌面空白处左键或中键拖动，滚轮在指针位置缩放；图标正常使用。Ctrl+Alt+U 切换设置，Ctrl+Alt+F11 退出。","Minimize the right-hand controls. Left-drag or middle-drag the desktop background; scroll to zoom at the cursor. Icons remain usable. Ctrl+Alt+U toggles settings, Ctrl+Alt+F11 exits."));
+    if(wallpaperActive&&ImGui::Button(tr("关闭设置界面（保留壁纸）","Hide settings (keep wallpaper)"),ImVec2(-1,0)))hideController=true;
 
     section(tr("位置","Location"));
     ImGui::TextDisabled(tr("目标经度 / 纬度","Target longitude / latitude"));
     static float coord[2]={110.0f,24.0f};
     ImGui::SetNextItemWidth(-1);
     ImGui::InputFloat2("##location",coord,"%.4f");
-    if(ImGui::Button(tr("前往经纬度","Go to coordinates"),ImVec2(-1,0)))c.reset(glm::clamp(double(coord[0]),-180.0,180.0),glm::clamp(double(coord[1]),-90.0,90.0),c.altitude());
+    if(ImGui::Button(tr("前往经纬度","Go to coordinates"),ImVec2(-1,0))){
+        const double lon=glm::clamp(double(coord[0]),-180.0,180.0),lat=glm::clamp(double(coord[1]),-90.0,90.0);
+        if(c.surfaceView())c.setSurfaceLocation(lon,lat);else c.reset(lon,lat,c.altitude());
+    }
     float h=float(c.altitude());
     ImGui::TextDisabled(tr("海拔高度","Altitude"));
     ImGui::SetNextItemWidth(-1);
-    if(ImGui::SliderFloat("##altitude",&h,float(nav::minHeightKm),float(nav::maxHeightKm),"%.3f km",ImGuiSliderFlags_Logarithmic))c.setAltitude(h);
+    if(ImGui::SliderFloat("##altitude",&h,float(nav::minHeightKm),float(c.surfaceView()?nav::Camera::surfaceMaxHeightKm:nav::maxHeightKm),"%.3f km",ImGuiSliderFlags_Logarithmic))c.setAltitude(h);
     ImGui::Checkbox(tr("显示地名（城市 / 城镇 / 村庄）","Place names (all levels)"),&s.showCities);
+    if(s.showCities){ImGui::Checkbox(tr("仅显示主要城市","Major cities only"),&s.majorOnly);ImGui::Checkbox(tr("主要城市当地时间","Major city local times"),&s.majorCityTime);if(s.majorCityTime){ImGui::Indent();ImGui::Checkbox(tr("显示相对时差","Show relative time difference"),&s.majorCityOffset);ImGui::Unindent();}}
     if(s.showCities)ImGui::TextDisabled(tr("地名数据：GeoNames · CC BY 4.0","Place names: GeoNames · CC BY 4.0"));
 
     section(tr("快速定位","Quick navigation"));
     const float pair=halfWidth();
-    if(ImGui::Button(tr("日照面","Day side"),ImVec2(pair,0)))daylight(c,s.utc);
+    if(ImGui::Button(tr("日照面","Day side"),ImVec2(pair,0))){if(c.surfaceView()){const auto sun=nav::sunDirection(s.utc);c.setSurfaceLocation(glm::degrees(std::atan2(sun.x,sun.z)),glm::degrees(std::asin(sun.y)));}else daylight(c,s.utc);}
     ImGui::SameLine();
     if(ImGui::Button(tr("夜晚面","Night side"),ImVec2(-1,0))){
         auto anti=-nav::sunDirection(s.utc);
-        c.reset(glm::degrees(std::atan2(anti.x,anti.z)),glm::degrees(std::asin(anti.y)),14000);
+        const double lon=glm::degrees(std::atan2(anti.x,anti.z)),lat=glm::degrees(std::asin(anti.y));if(c.surfaceView())c.setSurfaceLocation(lon,lat);else c.reset(lon,lat,14000);
     }
-    if(ImGui::Button(tr("亚洲","Asia"),ImVec2(pair,0)))c.reset(110,24,14000);
+    if(ImGui::Button(tr("亚洲","Asia"),ImVec2(pair,0))){if(c.surfaceView())c.setSurfaceLocation(110,24);else c.reset(110,24,14000);}
     ImGui::SameLine();
-    if(ImGui::Button(tr("地表平视","Surface horizon"),ImVec2(-1,0))){c.setAltitude(0.1);c.level();}
-    if(ImGui::Button(tr("看向太阳","Look at Sun"),ImVec2(pair,0)))c.look(nav::sunDirection(s.utc));
+    if(ImGui::Button(tr("地表平视","Surface horizon"),ImVec2(-1,0))){if(wallpaperActive)c.setSurfaceView(true);c.setAltitude(0.1);c.level();}
+    if(ImGui::Button(tr("看向太阳","Look at Sun"),ImVec2(pair,0))){if(wallpaperActive)c.setSurfaceView(true);c.look(nav::sunDirection(s.utc));}
     ImGui::SameLine();
-    if(ImGui::Button(tr("看向月球","Look at Moon"),ImVec2(-1,0)))c.look(nav::moonPosition(s.utc)-c.position());
+    if(ImGui::Button(tr("看向月球","Look at Moon"),ImVec2(-1,0))){if(wallpaperActive)c.setSurfaceView(true);c.look(nav::moonPosition(s.utc)-c.position());}
 
     if(ImGui::CollapsingHeader(tr("快捷键帮助","Keyboard shortcuts"))){
+        if(wallpaperActive)ImGui::TextWrapped(tr("0：地图。1：地表视角。地表拖动转头，滚轮升降，End 归正地平线。不支持自由飞行。Ctrl+Alt+U 显示设置。","0: map. 1: surface view. Drag to look, wheel to change height, End to level the horizon. No free flight. Ctrl+Alt+U shows settings."));
+        else
         ImGui::TextWrapped(tr("拖动：旋转地球 / 自由视角。滚轮：缩放 / 速度。WASD、R/F：移动。Q/E：滚转。Shift：加速。0–3：切换模式。End：归正。X：停止。U / H：隐藏或显示界面。F11：切换全屏。","Drag: rotate globe / free view. Wheel: zoom / speed. WASD, R/F: move. Q/E: roll. Shift: boost. 0–3: modes. End: level. X: stop. U/H: toggle UI. F11: fullscreen."));
     }
 }
 static void environmentPanel(Settings& s){
     section(tr("云层","Clouds"));ImGui::Checkbox(tr("显示全球云层","Show global clouds"),&s.clouds);
+    ImGui::Checkbox(tr("城市灯光照亮云层","City lights illuminate clouds"),&s.cityCloudLighting);
+    ImGui::TextWrapped(tr("使用全球缓存的城市光辐照度，随昼夜变化。","Cached global city irradiance, modulated by local twilight."));
+    ImGui::Checkbox(tr("自动更新实时云图（8K）","Auto-update live cloud map (8K)"),&s.liveClouds);
+    if(s.liveClouds){
+        ImGui::TextWrapped("%s",s.cloudLiveActive?tr("正在使用准实时卫星云图","Using near-real-time satellite cloud map"):tr("备用：NASA 历史云图","Fallback: NASA historical cloud map"));
+        if(s.cloudFetching)ImGui::TextDisabled("%s",tr("正在后台检查云图…","Checking cloud map in background..."));
+        else if(!s.cloudStatus.empty())ImGui::TextWrapped("%s",s.cloudStatus.c_str());
+        if(s.cloudReceived>0)ImGui::TextWrapped("%s %s",tr("最近获取：","Last received:"),utcLabel(double(s.cloudReceived)).c_str());
+        ImGui::BeginDisabled(s.cloudFetching);if(ImGui::Button(tr("立即检查云图","Check for cloud update"),ImVec2(-1,0)))s.cloudRefresh=true;ImGui::EndDisabled();
+        ImGui::TextWrapped("%s",tr("每30分钟检查；云图源每3小时发布。极区采用镜像补全，可能存在缺测。","Checks every 30 minutes; provider publishes every 3 hours. Polar gaps are mirrored; missing data may occur."));
+        ImGui::TextWrapped("Contains modified EUMETSAT data\nLive Cloud Maps (matteason)");
+    }
+    ImGui::BeginDisabled(s.cloudLiveActive);
     ImGui::TextDisabled(tr("云层绕极轴流速（度/小时）","Cloud rotation speed (deg/hour)"));
     ImGui::SetNextItemWidth(-1);
     ImGui::SliderFloat("##cloudspeed",&s.cloudSpeed,-360.0f,360.0f,"%.2f deg/h");
     ImGui::TextWrapped(tr("正值向东，负值向西；0 为静止。时间加速时云层同步加速。","Positive east, negative west; zero stops. Time acceleration also accelerates clouds."));
     if(ImGui::Button(tr("重置云层位置","Reset cloud rotation"),ImVec2(-1,0)))s.cloudRotation=0.0;
+    ImGui::EndDisabled();
     section(tr("极光","Aurora"));
     ImGui::Checkbox(tr("显示南北极光","Show polar aurora"),&s.aurora);
     if(s.aurora){
@@ -207,6 +383,7 @@ static void environmentPanel(Settings& s){
     ImGui::SliderFloat("##citylight",&s.cityLight,0.0f,10.0f,"%.2fx");
     ImGui::Checkbox(tr("城市夜光大气散射","City-light scattering"),&s.cityScatter);
     if(s.cityScatter){
+        ImGui::Checkbox(tr("城市多次散射（平行光近似）","City multiple scattering (parallel-light approximation)"),&s.cityMultiScatter);
         ImGui::TextDisabled(tr("每步地球 Alpha 采样","Earth alpha samples per step"));
         ImGui::SetNextItemWidth(-1);
         ImGui::SliderInt("##cityDirections",&s.cityDirections,4,128,tr("%d 点","%d samples"));
@@ -215,7 +392,7 @@ static void environmentPanel(Settings& s){
     section(tr("海洋","Ocean"));
     ImGui::TextDisabled(tr("GGX 海面粗糙度","GGX ocean roughness"));
     ImGui::SetNextItemWidth(-1);
-    ImGui::SliderFloat("##alpha",&s.alpha,0.003f,0.15f,"%.3f",ImGuiSliderFlags_Logarithmic);
+    ImGui::SliderFloat("##alpha",&s.alpha,0.003f,0.15f,"%.4f",ImGuiSliderFlags_Logarithmic);
     section(tr("星空和气辉","Stars and airglow"));
     ImGui::TextDisabled(tr("银河可视增益","Milky Way gain"));
     ImGui::SetNextItemWidth(-1);
@@ -317,7 +494,7 @@ static void postPanel(Settings& s){
 static int headless(const fs::path& base,const std::vector<std::wstring>& args) {
     nav::Camera camera; camera.fovY=90.0; Settings s;
     fs::path out=base/"renders"/"test.png";
-    int width=960,height=600,frames=1;bool moving=false,rotateView=false;
+    int width=960,height=600,frames=1;bool moving=false,rotateView=false,wallpaperReadbackTest=false;
     int spp=0,ptDepth=5,ptDirections=2,ptSteps=32,ptSunSamples=2;bool compare=false;int probeBatches=0;
     double lon=110,lat=24,alt=3123.822,orthoHeight=0.0; bool autoDay=true,level=false,lookSun=false,lookMoon=false,orthographic=false;
     for(size_t i=1;i<args.size();i++) {
@@ -345,6 +522,8 @@ static int headless(const fs::path& base,const std::vector<std::wstring>& args) 
         else if(a==L"--look-sun")lookSun=true;
         else if(a==L"--look-moon")lookMoon=true;
         else if(a==L"--moving") moving=true;
+        else if(a==L"--wallpaper-readback-test")wallpaperReadbackTest=true;
+        else if(a==L"--inertial-camera")s.inertialCamera=true;
         else if(a==L"--rotate-view") rotateView=true;
         else if(a==L"--full-sky-lut") s.camera.skyCull=false;
         else if(a==L"--steps") s.steps=std::stoi(value());
@@ -367,6 +546,10 @@ static int headless(const fs::path& base,const std::vector<std::wstring>& args) 
         else if(a==L"--full-meter")s.camera.planetMeter=false;
         else if(a==L"--city-scatter")s.cityScatter=true;
         else if(a==L"--no-city-scatter")s.cityScatter=false;
+        else if(a==L"--city-multi-scatter")s.cityMultiScatter=true;
+        else if(a==L"--no-city-multi-scatter")s.cityMultiScatter=false;
+        else if(a==L"--city-cloud-lighting")s.cityCloudLighting=true;
+        else if(a==L"--no-city-cloud-lighting")s.cityCloudLighting=false;
         else if(a==L"--no-clouds")s.clouds=false;
         else if(a==L"--cloud-speed")s.cloudSpeed=std::clamp(std::stof(value()),-360.0f,360.0f);
         else if(a==L"--cloud-rotation")s.cloudRotation=std::stod(value());
@@ -423,8 +606,18 @@ static int headless(const fs::path& base,const std::vector<std::wstring>& args) 
         return 0;
     }
     r.render(f,displayOf(s),true,{},s.camera); // warm up
+    if(wallpaperReadbackTest){
+        std::vector<uint32_t> pixels;auto t=Clock::now();
+        for(int i=0;i<8;++i)r.readWallpaper(pixels);
+        const double readbackMs=std::chrono::duration<double,std::milli>(Clock::now()-t).count()/8.0;
+        if(pixels.size()!=size_t(width)*height||pixels.empty()||std::any_of(pixels.begin(),pixels.end(),[](uint32_t p){return (p>>24)!=255u;}))
+            throw std::runtime_error("Wallpaper SDR readback failed");
+        fs::create_directories(fs::absolute(out).parent_path());
+        std::ofstream raw(out.wstring()+L".bgra",std::ios::binary);raw.write(reinterpret_cast<const char*>(pixels.data()),pixels.size()*sizeof(uint32_t));
+        std::ofstream timing(out.wstring()+L".readback.txt");timing<<"BGRA readback "<<readbackMs<<" ms average, "<<pixels.size()<<" pixels\n";
+    }
     auto start=Clock::now();
-    for(int i=0;i<frames;i++){if(moving){s.utc+=60.0;s.cloudRotation=std::remainder(s.cloudRotation+s.cloudSpeed/60.0,360.0);}if(rotateView){auto d=glm::angleAxis(glm::radians(13.0),camera.up())*camera.forward();camera.look(d);}if(moving||rotateView)f=frameOf(camera,s);r.render(f,displayOf(s),true,{},s.camera);}
+    for(int i=0;i<frames;i++){if(moving){const double oldUtc=s.utc;s.utc+=60.0;if(s.inertialCamera)camera.rebaseInertial(oldUtc,s.utc);s.cloudRotation=std::remainder(s.cloudRotation+s.cloudSpeed/60.0,360.0);}if(rotateView){auto d=glm::angleAxis(glm::radians(13.0),camera.up())*camera.forward();camera.look(d);}if(moving||rotateView)f=frameOf(camera,s);r.render(f,displayOf(s),true,{},s.camera);}
     double ms=std::chrono::duration<double,std::milli>(Clock::now()-start).count()/frames;
     r.save(out,out.extension()==L".hdr");
     std::ofstream log(out.wstring()+L".txt");
@@ -434,6 +627,7 @@ static int headless(const fs::path& base,const std::vector<std::wstring>& args) 
 }
 static std::vector<CityLabel> loadCities(const fs::path& base) {
     std::vector<CityLabel> result;
+    std::unordered_map<std::string,std::string> tz;{std::ifstream f(base/"assets"/"city_timezones.tsv");std::string row;while(std::getline(f,row)){if(!row.empty()&&row.back()=='\r')row.pop_back();auto a=row.find('\t'),b=row.find('\t',a+1);if(a!=std::string::npos&&b!=std::string::npos)tz[row.substr(0,b)]=row.substr(b+1);}}
     std::ifstream file(base/"assets"/"cities.tsv");
     std::string line;
     while(std::getline(file,line)){
@@ -444,13 +638,14 @@ static std::vector<CityLabel> loadCities(const fs::path& base) {
         std::getline(row>>std::ws,c.name);
         auto sep=c.name.find('\t');if(sep!=std::string::npos){c.englishName=c.name.substr(sep+1);c.name.resize(sep);}
         if(c.name.empty()) continue;
+        const auto a=line.find('\t'),b=line.find('\t',a+1);if(a!=std::string::npos&&b!=std::string::npos){auto found=tz.find(line.substr(0,b));if(found!=tz.end())c.timeZone=found->second;}
         lon=glm::radians(lon);lat=glm::radians(lat);
         c.n={std::sin(lon)*std::cos(lat),std::sin(lat),std::cos(lon)*std::cos(lat)};
         result.push_back(std::move(c));
     }
     return result;
 }
-static void drawCities(const std::vector<CityLabel>& cities,PlaceIndex& places,const nav::Camera& camera,ImVec2 top,ImVec2 extent){
+static void drawCities(const std::vector<CityLabel>& cities,PlaceIndex& places,const nav::Camera& camera,ImVec2 top,ImVec2 extent,const Settings& settings){
     const auto eye=camera.position(),front=camera.forward(),right=camera.right(),up=camera.up();
     const bool ortho=camera.orthographic();
     const double focal=extent.y/(2.0*(ortho?camera.orthoHalfHeight():std::tan(glm::radians(camera.fovY)*0.5)));
@@ -461,8 +656,10 @@ static void drawCities(const std::vector<CityLabel>& cities,PlaceIndex& places,c
     draw->PushClipRect(top,ImVec2(top.x+extent.x,top.y+extent.y),true);
     struct Box{float l,t,r,b;};std::vector<Box> accepted;
     accepted.reserve(128);
+    std::string clockPrefix;const int referenceOffset=settings.majorCityTime&&settings.majorCityOffset?wallpaperClockTime(settings,cities,clockPrefix).offset:0;
     auto add=[&](const CityLabel& c,bool baseCity){
         if(accepted.size()>=120)return;
+        const bool major=baseCity&&majorCity(c);if(settings.majorOnly&&!major)return;
         if(baseCity && c.population<minPop && !c.capital && !c.world)return;
         // Exact tangent-plane test: back-side cities cannot show through Earth.
         if(glm::dot(c.n,eye)<=(ortho?0.0:radius))return;
@@ -472,25 +669,160 @@ static void drawCities(const std::vector<CityLabel>& cities,PlaceIndex& places,c
         float y=float(top.y+extent.y*0.5-focal*glm::dot(v,up)/z);
         if(x<top.x||x>top.x+extent.x||y<top.y||y>top.y+extent.y)return;
         const auto& label=c.label(languageEnglish);
-        ImVec2 sz=ImGui::CalcTextSize(label.c_str());
-        Box box{x-5,y-8,x+sz.x+12,y+sz.y+3};
+        const auto localTime=mapCityTimeSuffix(c,major&&settings.majorCityTime,settings.utc);
+        const auto delta=mapCityOffset(c,!localTime.empty()&&settings.majorCityOffset,settings.utc,referenceOffset);
+        const int tier=cityFontTier(c,major);
+        ImFont* font=ImGui::GetFont();const float px=ImGui::GetFontSize()*cityFontScale[tier];
+        ImVec2 sz=font->CalcTextSizeA(px,FLT_MAX,0.0f,label.c_str());
+        const float nameWidth=sz.x;
+        const float timePx=ImGui::GetFontSize()*cityFontScale[std::min(tier+1,3)];
+        ImVec2 timeSize{};
+        if(!localTime.empty()){timeSize=font->CalcTextSizeA(timePx,FLT_MAX,0.0f,localTime.c_str());sz.x+=timeSize.x;}
+        const ImVec2 deltaSize=delta.empty()?ImVec2(0,0):font->CalcTextSizeA(timePx,FLT_MAX,0.0f,delta.c_str());
+        const float deltaY=y+sz.y*0.5f+2,deltaX=x+7+(nameWidth-deltaSize.x)*0.5f;
+        Box box{delta.empty()?x-5:std::min(x-5,deltaX-3),y-sz.y*0.5f-2,std::max(x+sz.x+12,deltaX+deltaSize.x+5),delta.empty()?y+sz.y*0.5f+3:deltaY+deltaSize.y+3};
         if(box.l<top.x||box.r>top.x+extent.x||box.t<top.y||box.b>top.y+extent.y)return;
         bool collision=false;
         for(auto b:accepted)if(box.l<b.r&&box.r>b.l&&box.t<b.b&&box.b>b.t){collision=true;break;}
         if(collision)return;
         accepted.push_back(box);
-        ImU32 point=c.capital?IM_COL32(255,217,140,245):c.level==2?IM_COL32(185,210,196,235):c.level==1?IM_COL32(198,231,255,240):IM_COL32(225,239,255,240);
-        float rad=c.level==2?1.7f:2.2f;
+        ImU32 point=IM_COL32(255,255,255,255);
+        float rad=3.0f*cityFontScale[tier];
         draw->AddCircleFilled(ImVec2(x,y),rad+1.4f,IM_COL32(0,0,0,220));
         draw->AddCircleFilled(ImVec2(x,y),rad,point);
-        draw->AddText(ImVec2(x+8,y-7),IM_COL32(0,0,0,230),label.c_str());
-        draw->AddText(ImVec2(x+7,y-8),IM_COL32(240,245,255,245),label.c_str());
+        draw->AddText(font,px,ImVec2(x+8,y-sz.y*0.5f+1),IM_COL32(0,0,0,230),label.c_str());
+        draw->AddText(font,px,ImVec2(x+7,y-sz.y*0.5f),IM_COL32(255,255,255,255),label.c_str());
+        if(!localTime.empty()){
+            draw->AddText(font,timePx,ImVec2(x+8+nameWidth,y-timeSize.y*0.5f+1),IM_COL32(0,0,0,230),localTime.c_str());
+            draw->AddText(font,timePx,ImVec2(x+7+nameWidth,y-timeSize.y*0.5f),IM_COL32(255,220,100,255),localTime.c_str());
+        }
+        if(!delta.empty()){
+            draw->AddText(font,timePx,ImVec2(deltaX+1,deltaY+1),IM_COL32(0,0,0,230),delta.c_str());
+            draw->AddText(font,timePx,ImVec2(deltaX,deltaY),IM_COL32(255,255,255,255),delta.c_str());
+        }
     };
     for(const auto& c:cities){add(c,true);if(accepted.size()>=120)break;}
-    const auto& nearby=places.query(camera,extent.x,extent.y);
-    for(const auto& c:nearby){add(c,false);if(accepted.size()>=120)break;}
+    if(!settings.majorOnly){const auto& nearby=places.query(camera,extent.x,extent.y);for(const auto& c:nearby){add(c,false);if(accepted.size()>=120)break;}}
     draw->PopClipRect();
 }
+// Render the wallpaper's own typography into the SDR DIB, independently of
+// the right-hand ImGui controller. Place selection uses the same map geometry.
+class WallpaperOverlay {
+    HFONT cityFont_[4]{},clockFont_=nullptr,prefixFont_=nullptr,dateFont_=nullptr;
+    int lastHeight_=0;
+    static HFONT font(int px,int weight,const wchar_t* face){
+        return CreateFontW(-px,0,0,0,weight,FALSE,FALSE,FALSE,DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,ANTIALIASED_QUALITY,DEFAULT_PITCH,face);
+    }
+    void fonts(int height){
+        if(lastHeight_==height&&cityFont_[0]&&cityFont_[1]&&cityFont_[2]&&cityFont_[3]&&clockFont_&&prefixFont_&&dateFont_)return;lastHeight_=height;
+        for(auto f:cityFont_)if(f)DeleteObject(f);if(clockFont_)DeleteObject(clockFont_);if(prefixFont_)DeleteObject(prefixFont_);if(dateFont_)DeleteObject(dateFont_);
+        const int cityPx=std::clamp(int(height*.0125),17,29);
+        for(int i=0;i<4;++i)cityFont_[i]=font(std::max(9,int(std::lround(cityPx*cityFontScale[i]))),FW_NORMAL,L"Microsoft YaHei UI");
+        clockFont_=font(std::clamp(int(height*.043),40,100),FW_LIGHT,L"Segoe UI Light");
+        prefixFont_=font(std::clamp(int(height*.043),40,100),FW_LIGHT,L"Segoe UI Light");
+        dateFont_=font(std::clamp(int(height*.019),22,45),FW_NORMAL,L"Microsoft YaHei UI");
+    }
+    static std::wstring wide(const std::string& s){
+        int n=MultiByteToWideChar(CP_UTF8,0,s.data(),int(s.size()),nullptr,0);
+        if(n<=0)return {};std::wstring w(size_t(n),L'\0');MultiByteToWideChar(CP_UTF8,0,s.data(),int(s.size()),w.data(),n);return w;
+    }
+    static void text(HDC dc,int x,int y,const std::wstring& s,COLORREF color,int shadow=1){
+        SetTextColor(dc,RGB(8,12,20));TextOutW(dc,x+shadow,y+shadow,s.data(),int(s.size()));
+        SetTextColor(dc,color);TextOutW(dc,x,y,s.data(),int(s.size()));
+    }
+    static int center(HDC dc,int width,const std::wstring& s){SIZE z{};GetTextExtentPoint32W(dc,s.data(),int(s.size()),&z);return (width-z.cx)/2;}
+public:
+    ~WallpaperOverlay(){for(auto f:cityFont_)if(f)DeleteObject(f);if(clockFont_)DeleteObject(clockFont_);if(prefixFont_)DeleteObject(prefixFont_);if(dateFont_)DeleteObject(dateFont_);}
+    void draw(HDC dc,int w,int h,const std::vector<CityLabel>& cities,PlaceIndex& places,const nav::Camera& camera,const Settings& settings){
+        const bool showCities=settings.showCities,showSurface=camera.surfaceView(),showClock=showSurface?settings.surfaceClock:settings.wallpaperClock;
+        fonts(h);const int saved=SaveDC(dc);SetBkMode(dc,TRANSPARENT);
+        const int topClock=std::max(12,int(h*.038)),clockHeight=std::clamp(int(h*.043),40,100);
+        struct Box{int l,t,r,b;};std::vector<Box> accepted;accepted.reserve(128);
+        if(showClock||showSurface)accepted.push_back({w/2-int(w*.18),topClock-8,w/2+int(w*.18),topClock+(showClock?clockHeight+std::max(48,int(h*.042)):0)+(showSurface?std::max(40,int(h*.040)):0)});
+        int surfaceY=topClock;
+        if(showCities&&cityFont_[0]){
+            SelectObject(dc,cityFont_[0]);SetTextAlign(dc,TA_LEFT|TA_TOP);
+            const auto eye=camera.position(),front=camera.forward(),right=camera.right(),up=camera.up();
+            const bool ortho=camera.orthographic();const double radius=nav::radiusKm;
+            const double focal=h/(2.0*(ortho?camera.orthoHalfHeight():std::tan(glm::radians(camera.fovY)*0.5)));
+            const double altitude=camera.altitude();
+            const int minPop=altitude>16000?2000000:altitude>6000?500000:altitude>1800?100000:altitude>500?25000:0;
+            std::string clockPrefix;const int referenceOffset=settings.majorCityTime&&settings.majorCityOffset?wallpaperClockTime(settings,cities,clockPrefix).offset:0;
+            auto dark=CreateSolidBrush(RGB(0,0,0)),white=CreateSolidBrush(RGB(255,255,255));
+            SelectObject(dc,GetStockObject(NULL_PEN));
+            auto add=[&](const CityLabel& c,bool baseCity){
+                const bool major=baseCity&&majorCity(c);if(settings.majorOnly&&!major)return;
+                if(accepted.size()>=120|| (baseCity&&c.population<minPop&&!c.capital&&!c.world))return;
+                if(glm::dot(c.n,eye)<=(ortho?0.0:radius))return;
+                const auto v=c.n*radius-eye;const double z=ortho?1.0:glm::dot(v,front);if(z<=0)return;
+                const int x=int(std::lround(w*.5+focal*glm::dot(v,right)/z)),y=int(std::lround(h*.5-focal*glm::dot(v,up)/z));
+                if(x<0||x>=w||y<0||y>=h)return;
+                const auto label=wide(c.label(languageEnglish));if(label.empty())return;const int tier=cityFontTier(c,major);
+                const auto localTime=wide(mapCityTimeSuffix(c,major&&settings.majorCityTime,settings.utc));
+                const auto delta=wide(mapCityOffset(c,!localTime.empty()&&settings.majorCityOffset,settings.utc,referenceOffset));
+                SelectObject(dc,cityFont_[tier]?cityFont_[tier]:cityFont_[0]);SIZE size{};GetTextExtentPoint32W(dc,label.data(),int(label.size()),&size);
+                const int nameWidth=size.cx;
+                const int timeTier=std::min(tier+1,3);
+                const auto nameFont=cityFont_[tier]?cityFont_[tier]:cityFont_[0];
+                const auto timeFont=cityFont_[timeTier]?cityFont_[timeTier]:nameFont;
+                SIZE timeSize{},deltaSize{};
+                if(!localTime.empty()){SelectObject(dc,timeFont);GetTextExtentPoint32W(dc,localTime.data(),int(localTime.size()),&timeSize);size.cx+=timeSize.cx;
+                    if(!delta.empty())GetTextExtentPoint32W(dc,delta.data(),int(delta.size()),&deltaSize);SelectObject(dc,nameFont);}
+                const int deltaX=x+8+(nameWidth-int(deltaSize.cx))/2,deltaY=y+int(size.cy)/2+2;
+                Box box{delta.empty()?x-5:std::min(x-5,deltaX-3),y-size.cy/2-2,std::max(x+int(size.cx)+12,deltaX+int(deltaSize.cx)+5),delta.empty()?y+int(size.cy)/2+3:deltaY+int(deltaSize.cy)+3};
+                if(box.l<0||box.t<0||box.r>=w||box.b>=h)return;
+                for(auto b:accepted)if(box.l<b.r&&box.r>b.l&&box.t<b.b&&box.b>b.t)return;
+                accepted.push_back(box);const int r=std::max(1,int(std::lround(3*cityFontScale[tier])));
+                SelectObject(dc,dark);Ellipse(dc,x-r-1,y-r-1,x+r+2,y+r+2);
+                SelectObject(dc,white);Ellipse(dc,x-r,y-r,x+r+1,y+r+1);
+                text(dc,x+8,y-size.cy/2,label,RGB(255,255,255));
+                if(!localTime.empty()){SelectObject(dc,timeFont);text(dc,x+8+nameWidth,y-timeSize.cy/2,localTime,RGB(255,220,100));}
+                if(!delta.empty())text(dc,deltaX,deltaY,delta,RGB(255,255,255));
+            };
+            for(const auto& c:cities){add(c,true);if(accepted.size()>=120)break;}
+            if(!settings.majorOnly)for(const auto& c:places.query(camera,w,h)){add(c,false);if(accepted.size()>=120)break;}
+            SelectObject(dc,GetStockObject(HOLLOW_BRUSH));DeleteObject(dark);DeleteObject(white);
+        }
+        if(showClock&&clockFont_&&dateFont_){
+            std::string prefix;ZoneTime zoned{};
+            if(showSurface){
+                const double lon=camera.longitude();
+                const int solarSeconds=nav::localSolarSeconds(lon,settings.utc);
+                const double meanEpoch=settings.utc+lon*240.0;
+                const double meanTod=glm::mod(meanEpoch,86400.0);
+                const auto solarEpoch=static_cast<std::time_t>(std::llround(meanEpoch+std::remainder(solarSeconds-meanTod,86400.0)));
+                zoned=fixedTime(solarEpoch,0);prefix=tr("地表太阳时","Local solar time");
+            }else zoned=wallpaperClockTime(settings,cities,prefix);
+            auto local=zoned.tm;wchar_t stamp[32]{},date[64]{};
+            std::wcsftime(stamp,32,L"%H:%M:%S",&local);
+            std::wcsftime(date,64,languageEnglish?L"%Y-%m-%d  %A":L"%Y年%m月%d日",&local);
+            std::wstring dates=date;
+            if(!languageEnglish){const wchar_t* weekdays[]={L"星期日",L"星期一",L"星期二",L"星期三",L"星期四",L"星期五",L"星期六"};dates+=L"  ";dates+=weekdays[local.tm_wday];}
+            SelectObject(dc,clockFont_);SetTextAlign(dc,TA_LEFT|TA_TOP);
+            const std::wstring clock=stamp;
+            const std::wstring heading=(showSurface||settings.clockPrefix)?wide(prefix):L"";
+            SIZE timeSize{},prefixSize{};GetTextExtentPoint32W(dc,clock.data(),int(clock.size()),&timeSize);
+            const int gap=heading.empty()?0:std::max(6,clockHeight/7);
+            const auto headingFont=prefixFont_?prefixFont_:clockFont_;
+            if(!heading.empty()){SelectObject(dc,headingFont);GetTextExtentPoint32W(dc,heading.data(),int(heading.size()),&prefixSize);}
+            const int rowHeight=std::max(prefixSize.cy,timeSize.cy);
+            const int x=(w-prefixSize.cx-gap-timeSize.cx)/2;
+            if(!heading.empty())text(dc,x,topClock+(rowHeight-prefixSize.cy)/2,heading,RGB(255,255,255),2);
+            SelectObject(dc,clockFont_);text(dc,x+prefixSize.cx+gap,topClock+(rowHeight-timeSize.cy)/2,clock,RGB(255,220,100),2);
+            SelectObject(dc,dateFont_);const int dateY=topClock+std::max(clockHeight,rowHeight)+13;text(dc,center(dc,w,dates),dateY,dates,RGB(255,255,255),1);
+            SIZE dateSize{};GetTextExtentPoint32W(dc,dates.data(),int(dates.size()),&dateSize);surfaceY=dateY+dateSize.cy+8;
+        }
+        if(showSurface&&dateFont_){
+            const double lat=camera.latitude(),lon=camera.longitude();wchar_t coord[128]{};
+            std::swprintf(coord,128,languageEnglish?L"Lat %.4f°%ls  /  Lon %.4f°%ls":L"纬度 %.4f°%ls  /  经度 %.4f°%ls",
+                std::abs(lat),lat<0?L"S":L"N",std::abs(lon),lon<0?L"W":L"E");
+            SelectObject(dc,dateFont_);SetTextAlign(dc,TA_LEFT|TA_TOP);
+            text(dc,center(dc,w,coord),surfaceY,coord,RGB(255,255,255),1);
+        }
+        if(saved)RestoreDC(dc,saved);
+    }
+};
 struct PathJob {
     int width=1280,height=800,spp=256,depth=5,directions=2,steps=32,sunSamples=2;
     int mode=0,completed=0; // 0 live, 1 rendering, 2 output
@@ -557,7 +889,7 @@ static void pathPanel(PathJob& p,Settings& s,bool& valid,std::string& status){
         }
     }
 }
-static int interactive(const fs::path& base,const fs::path& uiSmoke={},int smokePage=0,bool comparePreview=false,bool progressPreview=false) {
+static int interactive(const fs::path& base,const fs::path& uiSmoke={},int smokePage=0,bool comparePreview=false,bool progressPreview=false,InstanceGuard* instance=nullptr,bool initialWallpaper=false) {
     if(!glfwInit()) throw std::runtime_error("GLFW initialization failed");
     struct GlfwGuard{~GlfwGuard(){glfwTerminate();}} guard;
     glfwWindowHint(GLFW_CLIENT_API,GLFW_NO_API);
@@ -581,10 +913,24 @@ static int interactive(const fs::path& base,const fs::path& uiSmoke={},int smoke
     else io.Fonts->AddFontDefault();
     Renderer r; r.init(base,w);r.initGui(w);
     Settings s; nav::Camera camera;camera.fovY=90.0;daylight(camera,s.utc);camera.setAltitude(3123.822);
+    std::future<livecloud::Result> cloudJob;auto nextCloudCheck=Clock::time_point::min();
+    const auto cloudCancel=std::make_shared<std::atomic_bool>(false);
+    struct CancelCloudOnExit{std::shared_ptr<std::atomic_bool> flag;~CancelCloudOnExit(){flag->store(true);}} cancelCloudOnExit{cloudCancel};
+    bool checkedLocalCloud=false,cloudJobCacheOnly=false;
     const auto cities=loadCities(base);
     PlaceIndex places(base/"assets"/"places.bin");
     if(!uiSmoke.empty())s.showCities=true;
     Frame previous{}; bool valid=false,showPanel=true,dragging=false,fullscreen=false;
+    WallpaperHost wallpaper;WallpaperOverlay wallpaperOverlay;std::vector<uint32_t> wallpaperPixels;
+    WINDOWPLACEMENT normalPlacement{sizeof(WINDOWPLACEMENT)};bool controllerDocked=false,firstWallpaperFrame=false;
+    auto dockController=[&]{auto h=glfwGetWin32Window(w);normalPlacement.length=sizeof(normalPlacement);controllerDocked=GetWindowPlacement(h,&normalPlacement)!=FALSE;
+        if(!controllerDocked)return;auto rect=wallpaper.screen();MONITORINFO mi{sizeof(MONITORINFO)};
+        if(GetMonitorInfoW(MonitorFromWindow(h,MONITOR_DEFAULTTONEAREST),&mi))rect=mi.rcWork;
+        const int width=std::clamp(int(405.0*GetDpiForWindow(h)/96.0),405,700);
+        ShowWindow(h,SW_RESTORE);SetWindowPos(h,HWND_TOP,rect.right-width,rect.top,width,rect.bottom-rect.top,SWP_NOACTIVATE);};
+    auto restoreController=[&]{if(controllerDocked){auto h=glfwGetWin32Window(w);SetWindowPlacement(h,&normalPlacement);ShowWindow(h,normalPlacement.showCmd==SW_SHOWMAXIMIZED?SW_SHOWMAXIMIZED:SW_SHOWNORMAL);controllerDocked=false;}};
+    auto stopWallpaper=[&]{wallpaper.leave();camera.setSurfaceView(false);restoreController();r.setAsynchronousPresent(false);valid=false;showPanel=true;dragging=false;};
+    auto toggleController=[&]{auto h=glfwGetWin32Window(w);if(IsIconic(h)){ShowWindow(h,SW_RESTORE);SetForegroundWindow(h);}else glfwIconifyWindow(w);};
     int windowX=0,windowY=0,windowW=1440,windowH=900;bool wasMaximized=false;
     glm::dvec2 prevMouse{};
     auto last=Clock::now(); double renderMs=0;
@@ -592,38 +938,100 @@ static int interactive(const fs::path& base,const fs::path& uiSmoke={},int smoke
     PathJob pt;bool comparisonCaptured=false,progressCaptured=false;int previewBatches=0;
     if(comparePreview){page=6;pt.mode=1;pt.spp=128;pt.start=Clock::now();}
     if(progressPreview){page=6;pt.mode=1;pt.width=2560;pt.height=1600;pt.spp=253;pt.directions=16;s.disk=false;pt.start=Clock::now();}
-    while(!glfwWindowShouldClose(w)) {
+    while(true) {
+        if(glfwWindowShouldClose(w)){if(!wallpaper.active())break;glfwSetWindowShouldClose(w,GLFW_FALSE);glfwIconifyWindow(w);}
+        if(wallpaper.active()&&(wallpaper.exitRequested()||!wallpaper.alive()))stopWallpaper();
+        if(wallpaper.active()&&wallpaper.uiRequested())toggleController();
+        // HTTP and WIC decoding run on a worker; the Vulkan swap is on the render thread.
+        if(pt.mode==0){
+            if(cloudJob.valid()&&cloudJob.wait_for(std::chrono::seconds(0))==std::future_status::ready){
+                auto result=cloudJob.get();s.cloudFetching=false;s.cloudReceived=result.received;s.cloudStatus=result.status;
+                if(!result.pixels.bytes.empty()&&s.liveClouds){try{r.replaceLiveCloud(result.pixels);s.cloudLiveActive=true;valid=false;}catch(const std::exception& e){s.cloudStatus=e.what();}}
+                if(cloudJobCacheOnly){
+                    const auto age=std::time(nullptr)-result.checked;
+                    const auto remaining=(result.ok&&age>=0&&age<1800)?1800-age:0;
+                    nextCloudCheck=Clock::now()+std::chrono::seconds(remaining);
+                }else nextCloudCheck=Clock::now()+std::chrono::minutes(result.ok?30:10);
+                cloudJobCacheOnly=false;
+            }
+            const bool wantLive=s.liveClouds&&s.clouds;
+            if(s.cloudLiveActive!= (wantLive&&r.hasLiveCloud())){s.cloudLiveActive=r.selectLiveCloud(wantLive);valid=false;}
+            if(wantLive&&!cloudJob.valid()){
+                if(!checkedLocalCloud){
+                    checkedLocalCloud=true;
+                    if(fs::exists(base/"cloud-cache"/"clouds.jpg")){
+                        s.cloudFetching=true;cloudJobCacheOnly=true;
+                        cloudJob=std::async(std::launch::async,[base]{return livecloud::loadCached(base);});
+                    }
+                }
+                if(!cloudJob.valid()&&(s.cloudRefresh||Clock::now()>=nextCloudCheck)){
+                    s.cloudRefresh=false;s.cloudFetching=true;
+                    const bool needPixels=!r.hasLiveCloud();
+                    cloudJob=std::async(std::launch::async,[base,needPixels,cloudCancel]{return livecloud::fetch(base,needPixels,false,cloudCancel);});
+                }
+            }
+        }
+        if(instance&&instance->activationRequested()){auto h=glfwGetWin32Window(w);if(IsIconic(h))ShowWindow(h,SW_RESTORE);SetForegroundWindow(h);showPanel=true;}
         glfwPollEvents();
         int fw=0,fh=0;glfwGetFramebufferSize(w,&fw,&fh);
-        if(fw<=0 || fh<=0){glfwWaitEvents();last=Clock::now();continue;}
         auto tick=Clock::now();double dt=std::min(0.1,std::chrono::duration<double>(tick-last).count());last=tick;
-        if(pt.mode==0){if(s.live)s.utc=nowUTC(); else if(s.animate)s.utc+=dt*s.timeSpeed; s.cloudRotation=std::remainder(s.cloudRotation+s.cloudSpeed*dt*(s.animate?s.timeSpeed:1.0)/3600.0,360.0);}
+        if(pt.mode==0){const double oldUtc=s.utc;if(s.live)s.utc=nowUTC(); else if(s.animate)s.utc+=dt*s.timeSpeed;if(s.inertialCamera)camera.rebaseInertial(oldUtc,s.utc); s.cloudRotation=std::remainder(s.cloudRotation+s.cloudSpeed*dt*(s.animate?s.timeSpeed:1.0)/3600.0,360.0);}
+        if(wallpaper.active()){
+            auto in=wallpaper.input();const glm::dvec2 viewport(wallpaper.width(),wallpaper.height());
+            if(in.dragging)camera.drag({in.before.x,in.before.y},{in.after.x,in.after.y},viewport);
+            if(in.wheel)camera.scroll(double(in.wheel)/WHEEL_DELTA,{in.pointer.x,in.pointer.y},viewport);
+        }
+        auto capWallpaper=[&]{if(wallpaper.active()&&s.wallpaperFps>0){const auto period=std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1.0/s.wallpaperFps));std::this_thread::sleep_until(tick+period);}};
+        auto updateWallpaper=[&](uint32_t width,uint32_t height){
+            r.readWallpaper(wallpaperPixels);
+            if(!wallpaper.present(wallpaperPixels.data(),int(width),int(height),[&](HDC dc,int w,int h){wallpaperOverlay.draw(dc,w,h,cities,places,camera,s);})){status=tr("壁纸合成失败：","Wallpaper composition failed: ")+wallpaper.error();std::ofstream(base/"wallpaper_debug.log",std::ios::app)<<status<<"\n";stopWallpaper();}
+            else if(firstWallpaperFrame){std::ofstream(base/"wallpaper_debug.log",std::ios::app)<<"First wallpaper frame submitted: "<<width<<"x"<<height<<"\n";firstWallpaperFrame=false;}
+        };
+        if(fw<=0||fh<=0||glfwGetWindowAttrib(w,GLFW_ICONIFIED)){
+            if(wallpaper.active()){
+                const uint32_t rw=std::max(16,int(std::lround(wallpaper.width()*s.scale))),rh=std::max(16,int(std::lround(wallpaper.height()*s.scale)));
+                const bool changed=r.target(rw,rh);auto f=frameOf(camera,s);
+                r.render(f,displayOf(s),changed||!valid||std::memcmp(&previous,&f,sizeof(f))!=0,{},s.camera,false,false);
+                previous=f;valid=true;updateWallpaper(rw,rh);capWallpaper();
+            }else glfwWaitEventsTimeout(.1);
+            continue;
+        }
         r.resizeWindow(fw,fh);
         ImGui_ImplVulkan_NewFrame();ImGui_ImplGlfw_NewFrame();ImGui::NewFrame();
-        bool capture=false,saveHDR=false,changeFullscreen=false;
+        bool capture=false,saveHDR=false,changeFullscreen=false,startWallpaper=initialWallpaper,hideController=false,restartRequested=false,exitRequested=false;
+        initialWallpaper=false;
         if(!io.WantTextInput){
-            if(ImGui::IsKeyPressed(ImGuiKey_U,false)||ImGui::IsKeyPressed(ImGuiKey_H,false))showPanel=!showPanel;
-            if(ImGui::IsKeyPressed(ImGuiKey_F11,false))changeFullscreen=true;
+            if(ImGui::IsKeyPressed(ImGuiKey_U,false)||ImGui::IsKeyPressed(ImGuiKey_H,false)){if(wallpaper.active())hideController=true;else showPanel=!showPanel;}
+            if(!wallpaper.active()&&ImGui::IsKeyPressed(ImGuiKey_F11,false))changeFullscreen=true;
         }
         if(pt.mode!=0 && pt.prepared && !io.WantTextInput && ImGui::IsKeyPressed(ImGuiKey_C,false))pt.view=1-pt.view;
         if(!io.WantTextInput && pt.mode==0){
             if(ImGui::IsKeyPressed(ImGuiKey_Escape,false)) dragging=false;
 
             if(ImGui::IsKeyPressed(ImGuiKey_0,false)||ImGui::IsKeyPressed(ImGuiKey_Keypad0,false))camera.setFlightMode(0);
-            if(ImGui::IsKeyPressed(ImGuiKey_1,false))camera.setFlightMode(1);
-            if(ImGui::IsKeyPressed(ImGuiKey_2,false))camera.setFlightMode(2);
-            if(ImGui::IsKeyPressed(ImGuiKey_3,false))camera.setFlightMode(3);
+            if(ImGui::IsKeyPressed(ImGuiKey_1,false)){if(wallpaper.active())camera.setSurfaceView(true);else camera.setFlightMode(1);}
+            if(!wallpaper.active()&&ImGui::IsKeyPressed(ImGuiKey_2,false))camera.setFlightMode(2);
+            if(!wallpaper.active()&&ImGui::IsKeyPressed(ImGuiKey_3,false))camera.setFlightMode(3);
             if(ImGui::IsKeyPressed(ImGuiKey_End,false))camera.rectify();
             if(ImGui::IsKeyPressed(ImGuiKey_X,false))camera.stop();
-            camera.roll((double(ImGui::IsKeyDown(ImGuiKey_Q))-double(ImGui::IsKeyDown(ImGuiKey_E)))*dt*1.4);
+            if(!wallpaper.active())camera.roll((double(ImGui::IsKeyDown(ImGuiKey_Q))-double(ImGui::IsKeyDown(ImGuiKey_E)))*dt*1.4);
         }
         ImGui::SetNextWindowPos(ImVec2(0,0));ImGui::SetNextWindowSize(io.DisplaySize);
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,showPanel?ImVec2(8,8):ImVec2(0,0));
         ImGui::Begin("Grafun Earth",nullptr,ImGuiWindowFlags_NoDecoration|ImGuiWindowFlags_NoMove|ImGuiWindowFlags_NoSavedSettings|ImGuiWindowFlags_NoBringToFrontOnFocus);
         if(showPanel){
-            const float panelWidth=std::clamp(io.DisplaySize.x*0.26f,320.0f,380.0f);
+            const float panelWidth=wallpaper.active()?std::max(1.0f,io.DisplaySize.x-16.0f):std::clamp(io.DisplaySize.x*0.26f,320.0f,380.0f);
             ImGui::BeginChild("controls",ImVec2(panelWidth,0),ImGuiChildFlags_Borders,
                 ImGuiWindowFlags_NoScrollbar|ImGuiWindowFlags_NoScrollWithMouse);
+            if(ImGui::Button(tr("退出程序","Exit application"),ImVec2(-1,30))){
+                if(pt.mode==1)ImGui::OpenPopup("##confirmExitRender");else exitRequested=true;
+            }
+            if(ImGui::BeginPopupModal("##confirmExitRender",nullptr,ImGuiWindowFlags_AlwaysAutoResize)){
+                ImGui::TextUnformatted(tr("退出会丢失当前未完成的路径追踪进度。","Exit will discard the unfinished path tracing render."));
+                if(ImGui::Button(tr("退出","Exit"))){exitRequested=true;ImGui::CloseCurrentPopup();}
+                ImGui::SameLine();if(ImGui::Button(tr("取消","Cancel")))ImGui::CloseCurrentPopup();
+                ImGui::EndPopup();
+            }
             ImGui::TextColored(ImVec4(.50f,.78f,1,1),"GRAFUN  /  EARTH");
             ImGui::SameLine();
             ImGui::SetNextItemWidth(100);
@@ -648,14 +1056,14 @@ static int interactive(const fs::path& base,const fs::path& uiSmoke={},int smoke
                 ImGui::PopID();
                 if(i%columns!=columns-1)ImGui::SameLine();
             }
-            if(ImGui::Button(pt.mode==0?tr("离线路径追踪","Offline path tracing"):tr("查看渲染进度","View render progress"),ImVec2(-1,30)))page=6;
+            ImGui::BeginDisabled(wallpaper.active());if(ImGui::Button(pt.mode==0?tr("离线路径追踪","Offline path tracing"):tr("查看渲染进度","View render progress"),ImVec2(-1,30)))page=6;ImGui::EndDisabled();
             ImGui::Separator();
-            const float bodyHeight=std::max(85.f,ImGui::GetContentRegionAvail().y-112.f);
+            const float bodyHeight=std::max(85.f,ImGui::GetContentRegionAvail().y-(wallpaper.active()?170.f:145.f));
             ImGui::BeginChild("settings_page",ImVec2(0,bodyHeight),ImGuiChildFlags_None);
             if(pt.mode!=0)page=6;
             switch(page){
-                case 0: cameraPanel(camera,s,fullscreen,changeFullscreen);break;
-                case 1: timePanel(s);break;
+                case 0: cameraPanel(camera,s,fullscreen,changeFullscreen,startWallpaper,wallpaper.active(),hideController,cities);break;
+                case 1: timePanel(s,camera);break;
                 case 2: environmentPanel(s);break;
                 case 3: qualityPanel(s);break;
                 case 4: photoPanel(camera,s);break;
@@ -669,8 +1077,30 @@ static int interactive(const fs::path& base,const fs::path& uiSmoke={},int smoke
             capture=ImGui::Button(tr("保存 PNG","Save PNG"),ImVec2(pair,0));ImGui::SameLine();
             saveHDR=ImGui::Button(tr("保存 HDR","Save HDR"),ImVec2(-1,0));ImGui::EndDisabled();
             ImGui::TextDisabled("%.2f ms / %.0f FPS",renderMs,io.Framerate);
+            ImGui::BeginDisabled(pt.mode==1);
+            if(ImGui::Button(tr("重启程序","Restart application"),ImVec2(-1,0)))restartRequested=true;
+            ImGui::EndDisabled();
             if(!status.empty())ImGui::TextWrapped("%s",status.c_str());
-            ImGui::EndChild();ImGui::SameLine();
+            if(wallpaper.active()&&ImGui::Button(tr("最小化设置（壁纸继续）","Minimize settings (keep wallpaper)"),ImVec2(-1,0)))hideController=true;
+            ImGui::EndChild();if(!wallpaper.active())ImGui::SameLine();
+        }
+        if(restartRequested||exitRequested){
+            const bool wasWallpaper=wallpaper.active();
+            ImGui::End();ImGui::PopStyleVar();ImGui::EndFrame();
+            if(wasWallpaper)wallpaper.leave();
+            return exitRequested?0:(wasWallpaper?restartWallpaper:restartNormal);
+        }
+        if(wallpaper.active()){
+            const uint32_t rw=std::max(16,int(std::lround(wallpaper.width()*s.scale))),rh=std::max(16,int(std::lround(wallpaper.height()*s.scale)));
+            const bool changed=r.target(rw,rh);auto f=frameOf(camera,s);
+            const bool refresh=changed||!valid||std::memcmp(&previous,&f,sizeof(f))!=0;
+            ImGui::End();ImGui::PopStyleVar();ImGui::Render();
+            auto start=Clock::now();r.render(f,displayOf(s),refresh,{},s.camera);
+            renderMs=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
+            previous=f;valid=true;updateWallpaper(rw,rh);
+            if(capture||saveHDR){auto path=base/"renders"/("Earth_"+stamp()+(saveHDR?".hdr":".png"));try{r.save(path,saveHDR);status="Saved: "+path.filename().u8string();}catch(const std::exception& e){status=e.what();}}
+            if(startWallpaper)stopWallpaper();else if(hideController&&wallpaper.active())glfwIconifyWindow(w);
+            capWallpaper();continue;
         }
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,ImVec2(0,0));
         ImGui::BeginChild("viewport",ImVec2(0,0),ImGuiChildFlags_None,ImGuiWindowFlags_NoScrollbar|ImGuiWindowFlags_NoScrollWithMouse);
@@ -679,6 +1109,7 @@ static int interactive(const fs::path& base,const fs::path& uiSmoke={},int smoke
         uint32_t rw=std::max(16,int(std::lround(available.x*io.DisplayFramebufferScale.x*s.scale)));
         uint32_t rh=std::max(16,int(std::lround(available.y*io.DisplayFramebufferScale.y*s.scale)));
         if(pt.mode!=0){rw=uint32_t(pt.width);rh=uint32_t(pt.height);}
+        if(wallpaper.active()){rw=std::max(16,int(std::lround(wallpaper.width()*s.scale)));rh=std::max(16,int(std::lround(wallpaper.height()*s.scale)));}
         bool changed=r.target(rw,rh);
         if(pt.mode==1 && !pt.prepared){pt.frame=frameOf(camera,s);pt.settings=s;camera.stop();}
         ImVec2 top=ImGui::GetCursorScreenPos();
@@ -700,7 +1131,7 @@ static int interactive(const fs::path& base,const fs::path& uiSmoke={},int smoke
 
             camera.move(dt,axis(ImGuiKey_D,ImGuiKey_A),axis(ImGuiKey_W,ImGuiKey_S),axis(ImGuiKey_R,ImGuiKey_F),io.KeyShift?4.0:1.0);
         }else if(pt.mode==0 && camera.freeFlight)camera.move(dt,0,0,0);
-        if(pt.mode==0 && s.showCities)drawCities(cities,places,camera,top,available);
+        if(!wallpaper.active()&&pt.mode==0 && s.showCities)drawCities(cities,places,camera,top,available,s);
         ImGui::EndChild();ImGui::PopStyleVar();ImGui::End();ImGui::PopStyleVar();
         auto f=frameOf(camera,s);
         const bool refresh=changed||!valid||std::memcmp(&previous,&f,sizeof(f))!=0;
@@ -751,7 +1182,13 @@ static int interactive(const fs::path& base,const fs::path& uiSmoke={},int smoke
             }
         }else r.render(f,displayOf(s),refresh,smokeShot?uiSmoke:fs::path{},cameraOptions);
         renderMs=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
-        if(changeFullscreen){
+        if(wallpaper.active())updateWallpaper(rw,rh);
+        if(startWallpaper&&pt.mode==0&&!fullscreen){
+            if(wallpaper.active()){wallpaper.leave();r.setAsynchronousPresent(false);}
+            else if(wallpaper.enter(glfwGetWin32Window(w))){dragging=false;camera.setFlightMode(0);camera.stop();showPanel=true;r.setAsynchronousPresent(true);dockController();firstWallpaperFrame=true;std::ofstream(base/"wallpaper_debug.log")<<"Entered wallpaper layer "<<wallpaper.width()<<"x"<<wallpaper.height()<<"\n";}
+            else {status=tr("无法进入壁纸模式：","Wallpaper unavailable: ")+wallpaper.error();std::ofstream(base/"wallpaper_debug.log")<<status<<"\n";}
+        }
+        if(changeFullscreen&&!wallpaper.active()){
             if(!fullscreen){
                 glfwGetWindowPos(w,&windowX,&windowY);glfwGetWindowSize(w,&windowW,&windowH);
                 wasMaximized=glfwGetWindowAttrib(w,GLFW_MAXIMIZED)==GLFW_TRUE;
@@ -770,6 +1207,7 @@ static int interactive(const fs::path& base,const fs::path& uiSmoke={},int smoke
             try {r.save(path,saveHDR);status="Saved: "+path.filename().u8string();}
             catch(const std::exception& e){status=e.what();}
         }
+        capWallpaper();
     }
     return 0;
 }
@@ -785,10 +1223,86 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int) {
         if(!argv)throw std::runtime_error("Command line error");
         std::vector<std::wstring> args(argv,argv+argc);LocalFree(argv);
         cli=args.size()>1;
+        if(args.size()==2&&args[1]==L"--live-cloud-probe"){
+            auto result=std::async(std::launch::async,[base]{return livecloud::fetch(base,true);}).get();
+            std::ofstream log(base/"live_cloud_probe.log");
+            log<<result.status<<"\nDownloaded or cached pixels: "<<result.pixels.width<<"x"<<result.pixels.height<<"\n";
+            if(result.pixels.bytes.empty())return 1;
+            Renderer r;r.init(base,nullptr);r.replaceLiveCloud(result.pixels);r.target(320,200);
+            Settings demo;demo.cloudLiveActive=true;nav::Camera cam;cam.fovY=90;daylight(cam,demo.utc);cam.setAltitude(3123.822);
+            r.render(frameOf(cam,demo),displayOf(demo),true,{},demo.camera);
+            r.save(base/"live_cloud_probe.png",false);
+            log<<"GPU uploaded R8 cloud map and rendered: "<<r.hasLiveCloud()<<"\n";
+            auto local=std::async(std::launch::async,[base]{return livecloud::loadCached(base);}).get();
+            log<<"Local startup cache: "<<local.ok<<" / "<<local.pixels.width<<"x"<<local.pixels.height<<"\n";
+            auto conditional=std::async(std::launch::async,[base]{return livecloud::fetch(base,false);}).get();
+            log<<"Conditional update: "<<conditional.status<<"\n";
+            if(!local.ok||!conditional.ok)return 1;
+            return r.hasLiveCloud()?0:1;
+        }
+        if(args.size()==2 && args[1]==L"--instance-probe"){
+            const std::wstring suffix=std::to_wstring(GetCurrentProcessId());
+            const auto mutex=L"Local\\GrafunEarth.TestMutex."+suffix,event=L"Local\\GrafunEarth.TestEvent."+suffix;
+            InstanceGuard first(mutex.c_str(),event.c_str());
+            if(!first.owned())return 1;
+            // Windows mutexes are recursive per thread, so simulate a separate launch on another thread.
+            bool blocked=false;std::thread other([&]{InstanceGuard duplicate(mutex.c_str(),event.c_str());blocked=!duplicate.owned();});other.join();
+            const bool signaled=first.activationRequested();
+            first.release();InstanceGuard next(mutex.c_str(),event.c_str());
+            std::ofstream log(base/"instance_probe.log");log<<"Duplicate blocked: "<<blocked<<"\nActivation signaled: "<<signaled<<"\nRestart lock reacquired: "<<next.owned()<<"\n";
+            return blocked&&signaled&&next.owned()?0:1;
+        }
+        if(args.size()==2 && args[1]==L"--wallpaper-probe"){
+            std::ofstream log(base/"wallpaper_probe.log");
+            if(!glfwInit()){log<<"GLFW init failed";return 1;}
+            glfwWindowHint(GLFW_CLIENT_API,GLFW_NO_API);glfwWindowHint(GLFW_VISIBLE,GLFW_FALSE);
+            GLFWwindow* temp=glfwCreateWindow(64,64,"Grafun hidden wallpaper test",nullptr,nullptr);
+            if(!temp){log<<"Controller creation failed";glfwTerminate();return 1;}
+            WallpaperHost probe;
+            bool ok=probe.enter(glfwGetWin32Window(temp),true);
+            log<<"Enter: "<<ok<<" "<<probe.error()<<"; monitor "<<probe.width()<<"x"<<probe.height()<<"\n";
+            if(ok){
+                nav::Camera camera;camera.reset(110,24,3123.822);camera.fovY=90;WallpaperOverlay overlay;
+                const auto cities=loadCities(base);PlaceIndex places(base/"assets"/"places.bin");
+                std::vector<uint32_t> pixels(size_t(probe.width())*probe.height(),0xff203040u);
+                ok=probe.present(pixels.data(),probe.width(),probe.height(),[&](HDC dc,int w,int h){Settings demo;demo.majorCityTime=true;demo.majorCityOffset=true;demo.majorOnly=true;demo.clockMode=2;for(int n=0;n<int(cities.size());++n)if(cities[n].englishName=="Beijing"){demo.clockCity=n;break;}overlay.draw(dc,w,h,cities,places,camera,demo);});
+                const auto changed=probe.countDifferentPixels(0xff203040u);
+                log<<"Present: "<<ok<<" "<<probe.error()<<"\nOverlay pixels drawn: "<<changed<<"\n";
+                int majors=0,mapped=0;for(const auto& c:cities)if(majorCity(c)){++majors;if(!c.timeZone.empty())++mapped;}
+                log<<"Major cities with a timezone: "<<mapped<<"/"<<majors<<"\n";
+                const auto b=cityClockTime(1798761600,"China Standard Time"),ny=cityClockTime(1798761600,"Eastern Standard Time"),summer=cityClockTime(1814400000,"Eastern Standard Time"),india=cityClockTime(1798761600,"India Standard Time");
+                log<<"Offsets, Beijing "<<b.offset<<", New York winter "<<ny.offset<<", New York summer "<<summer.offset<<", India "<<india.offset<<"\n";
+                Settings clockTest;clockTest.clockMode=1;clockTest.clockOffsetMinutes=480;clockTest.utc=1798761600;
+                std::string prefix;const auto before=wallpaperClockTime(clockTest,cities,prefix);clockTest.utc+=3600;
+                const auto after=wallpaperClockTime(clockTest,cities,prefix);
+                auto beforeTm=before.tm,afterTm=after.tm;
+                const bool clockFollows=before.valid&&after.valid&&_mkgmtime64(&afterTm)-_mkgmtime64(&beforeTm)==3600&&prefix=="UTC+8";
+                const bool offsetsCorrect=relativeHours(ny.offset-b.offset)=="(-13h)"&&relativeHours(india.offset-b.offset)=="(-2.5h)"&&relativeHours(45)=="(+0.75h)"&&relativeHours(0)=="(0h)";
+                log<<"Relative city timezone differences: "<<offsetsCorrect<<"\n";
+                log<<"Wallpaper clock follows simulated UTC: "<<clockFollows<<"\n";
+                ok=ok&&changed>500&&mapped==majors&&b.valid&&b.offset==480&&ny.valid&&ny.offset==-300&&summer.valid&&summer.offset==-240&&india.valid&&india.offset==330&&clockFollows&&offsetsCorrect;
+                camera.setSurfaceView(true);camera.setSurfaceLocation(110,24);
+                const bool surfaceOk=probe.present(pixels.data(),probe.width(),probe.height(),[&](HDC dc,int w,int h){Settings demo;demo.showCities=false;demo.surfaceClock=true;demo.utc=1798761600;overlay.draw(dc,w,h,cities,places,camera,demo);});
+                const auto surfacePixels=probe.countDifferentPixels(0xff203040u);
+                log<<"Surface solar clock and coordinates: "<<surfaceOk<<" / overlay pixels "<<surfacePixels<<"\n";
+                ok=ok&&surfaceOk&&surfacePixels>500;
+            }
+            probe.leave();glfwDestroyWindow(temp);glfwTerminate();return ok?0:1;
+        }
         if((args.size()==3||args.size()==4)&&args[1]==L"--ui-smoke")return interactive(base,args[2],args.size()==4?std::stoi(args[3]):0);
         if(args.size()==2 && args[1]==L"--compare-preview")return interactive(base,{},6,true);
         if(args.size()==2 && args[1]==L"--progress-preview")return interactive(base,{},6,false,true);
-        return cli?headless(base,args):interactive(base);
+        if(!cli||(args.size()==2&&args[1]==L"--restart-wallpaper")){
+            InstanceGuard instance;
+            if(!instance.owned())return 0;
+            const int result=interactive(base,{},0,false,false,&instance,cli);
+            if(result!=restartNormal&&result!=restartWallpaper)return result;
+            // All Vulkan/GLFW/wallpaper objects have been destroyed before releasing the lock.
+            instance.release();
+            if(!launchRestart(base,result==restartWallpaper))throw std::runtime_error("Unable to restart Grafun Earth");
+            return 0;
+        }
+        return headless(base,args);
     } catch(const std::exception& e) {
         if(!base.empty()){std::ofstream log(base/"GrafunEarth_error.log");log<<e.what()<<"\n";}
         if(!cli)MessageBoxA(nullptr,e.what(),"Grafun Earth error",MB_ICONERROR);

@@ -22,7 +22,7 @@ find_program(GLSLANG NAMES glslangValidator glslang
     HINTS "$ENV{VULKAN_SDK}/Bin" "C:/Program Files/RenderDoc/plugins/spirv" REQUIRED)
 file(GLOB GLSL_HEADERS CONFIGURE_DEPENDS shaders/*.glsl)
 set(SPIRV "")
-foreach(MODE realtime display skyview meter meter_reduce bloom camera_lens offline)
+foreach(MODE realtime display skyview meter meter_reduce bloom camera_lens offline city_cloud)
     set(FILE "${PROJECT_SOURCE_DIR}/shaders/${MODE}.comp")
     set(OUT "${PROJECT_BINARY_DIR}/spv/${MODE}.spv")
     add_custom_command(OUTPUT "${OUT}"
@@ -36,7 +36,10 @@ add_executable(GrafunEarth WIN32 src/main.cpp src/renderer.cpp src/image.cpp)
 add_dependencies(GrafunEarth earth_shaders)
 target_include_directories(GrafunEarth PRIVATE vendor/glm)
 target_compile_definitions(GrafunEarth PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_link_libraries(GrafunEarth PRIVATE gui windowscodecs ole32 shell32)
+target_link_libraries(GrafunEarth PRIVATE gui windowscodecs ole32 oleaut32 oleacc shell32 winhttp)
+if(MSVC)
+    target_link_options(GrafunEarth PRIVATE "/MANIFESTINPUT:${PROJECT_SOURCE_DIR}/src/grafun.manifest")
+endif()
 add_custom_target(runtime ALL
     COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:GrafunEarth>/shaders"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${SPIRV} "$<TARGET_FILE_DIR:GrafunEarth>/shaders"

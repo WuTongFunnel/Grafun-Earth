@@ -1,0 +1,4 @@
+Live Cloud Maps (matteason): https://github.com/matteason/live-cloud-maps
+Contains modified EUMETSAT data.
+Near-real-time 8192x4096 grayscale cloud image: https://clouds.matteason.co.uk/images/8192x4096/clouds.jpg
+Updates every three hours; polar mirroring and missing regions are possible. Grafun Earth checks conditionally every 30 minutes, retaining last valid image.

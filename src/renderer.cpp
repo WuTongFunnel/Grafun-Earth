@@ -118,7 +118,7 @@ Renderer::Image Renderer::makeImage(uint32_t w,uint32_t h,VkFormat fmt,VkImageUs
     image.view=imageView(image.handle,fmt,levels);
     return image;
 }
-Renderer::Buffer Renderer::staging(VkDeviceSize bytes,VkBufferUsageFlags usage) {
+Renderer::Buffer Renderer::staging(VkDeviceSize bytes,VkBufferUsageFlags usage,bool preferCached) {
     VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     ci.size=bytes; ci.usage=usage;
     Buffer b;
@@ -128,6 +128,9 @@ Renderer::Buffer Renderer::staging(VkDeviceSize bytes,VkBufferUsageFlags usage) 
     VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
     ai.allocationSize=r.size;
     ai.memoryTypeIndex=memoryIndex(r.memoryTypeBits,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if(preferCached){VkPhysicalDeviceMemoryProperties props{};vkGetPhysicalDeviceMemoryProperties(gpu,&props);
+        constexpr auto flags=VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT|VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        for(uint32_t i=0;i<props.memoryTypeCount;++i)if((r.memoryTypeBits&(1u<<i))&&(props.memoryTypes[i].propertyFlags&flags)==flags){ai.memoryTypeIndex=i;break;}}
     VK(vkAllocateMemory(device,&ai,nullptr,&b.mem));
     VK(vkBindBufferMemory(device,b.handle,b.mem,0));
     return b;
@@ -174,8 +177,10 @@ void Renderer::upload(uint32_t index,const char* file) {
     uint32_t levels=1;
     if(index<2 || index>=6) for(uint32_t x=data.width;x>1;x>>=1) ++levels;
     VkFormat fmt=(index==0 || index>=6)?VK_FORMAT_R8G8B8A8_UNORM:index==1?VK_FORMAT_R16G16B16A16_UNORM:VK_FORMAT_R32G32B32A32_SFLOAT;
-    auto& tex=textures[index];
-    tex=makeImage(data.width,data.height,fmt,VK_IMAGE_USAGE_SAMPLED_BIT|
+    textures[index]=uploadPixels(data,fmt,levels);
+}
+Renderer::Image Renderer::uploadPixels(const Pixels& data,VkFormat fmt,uint32_t levels){
+    Image tex=makeImage(data.width,data.height,fmt,VK_IMAGE_USAGE_SAMPLED_BIT|
         VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT,levels);
     Buffer b=staging(data.bytes.size(),VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
     void* mapped;
@@ -199,7 +204,24 @@ void Renderer::upload(uint32_t index,const char* file) {
         transition(tex.handle,srcLayout,sampled,i-1);
     }
     transition(tex.handle,dstLayout,sampled,levels-1);
-    submit(); release(b);
+    submit(); release(b);return tex;
+}
+bool Renderer::selectLiveCloud(bool enabled){
+    enabled=enabled&&hasLiveCloud();
+    if(enabled==liveCloudSelected)return enabled;
+    VK(vkDeviceWaitIdle(device));
+    VkDescriptorImageInfo info{wrap,enabled?liveCloud.view:textures[6].view,sampled};
+    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};write.dstSet=desc;write.dstBinding=12;write.descriptorCount=1;write.descriptorType=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;write.pImageInfo=&info;
+    vkUpdateDescriptorSets(device,1,&write,0,nullptr);
+    liveCloudSelected=enabled;skyValid=false;bloomValid=false;lensValid=false;
+    return enabled;
+}
+void Renderer::replaceLiveCloud(const Pixels& data){
+    if(data.width!=8192||data.height!=4096||data.bytes.size()!=size_t(data.width)*data.height)throw std::runtime_error("Invalid live cloud pixels");
+    VK(vkDeviceWaitIdle(device));uint32_t levels=1;for(uint32_t x=data.width;x>1;x>>=1)++levels;
+    Image fresh=uploadPixels(data,VK_FORMAT_R8_UNORM,levels),old=liveCloud;
+    if(liveCloudSelected)selectLiveCloud(false);
+    liveCloud=fresh;release(old);selectLiveCloud(true);
 }
 void Renderer::makePipeline(uint32_t i,const char* file) {
     std::ifstream in(base/"shaders"/file,std::ios::binary|std::ios::ate);
@@ -218,15 +240,15 @@ void Renderer::makePipeline(uint32_t i,const char* file) {
     vkDestroyShaderModule(device,module,nullptr);
 }
 void Renderer::createCompute() {
-    VkDescriptorPoolSize sizes[]={{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,6},{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,13},{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,2}};
-    auto descriptorType=[](uint32_t i){return (i==14||i==20)?VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:(i<2 || i==8 || i==9 || i==16 || i==17)?VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;};
+    VkDescriptorPoolSize sizes[]={{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,7},{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,14},{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,2}};
+    auto descriptorType=[](uint32_t i){return (i==14||i==20)?VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:(i<2 || i==8 || i==9 || i==16 || i==17 || i==21)?VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;};
     VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     pool.poolSizeCount=3; pool.pPoolSizes=sizes; pool.maxSets=1;
     VK(vkCreateDescriptorPool(device,&pool,nullptr,&descPool));
-    VkDescriptorSetLayoutBinding bindings[21]{};
-    for(uint32_t i=0;i<21;++i) bindings[i]={i,descriptorType(i),1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr};
+    VkDescriptorSetLayoutBinding bindings[23]{};
+    for(uint32_t i=0;i<23;++i) bindings[i]={i,descriptorType(i),1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr};
     VkDescriptorSetLayoutCreateInfo sl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    sl.bindingCount=21; sl.pBindings=bindings;
+    sl.bindingCount=23; sl.pBindings=bindings;
     VK(vkCreateDescriptorSetLayout(device,&sl,nullptr,&setLayout));
     VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     ai.descriptorPool=descPool; ai.descriptorSetCount=1; ai.pSetLayouts=&setLayout;
@@ -237,7 +259,7 @@ void Renderer::createCompute() {
     pl.pushConstantRangeCount=1; pl.pPushConstantRanges=&range;
     VK(vkCreatePipelineLayout(device,&pl,nullptr,&layout));
     makePipeline(0,"realtime.spv"); makePipeline(1,"display.spv"); makePipeline(2,"skyview.spv");
-    makePipeline(3,"meter.spv");makePipeline(4,"meter_reduce.spv");makePipeline(5,"bloom.spv");makePipeline(6,"camera_lens.spv");makePipeline(7,"offline.spv");
+    makePipeline(3,"meter.spv");makePipeline(4,"meter_reduce.spv");makePipeline(5,"bloom.spv");makePipeline(6,"camera_lens.spv");makePipeline(7,"offline.spv");makePipeline(8,"city_cloud.spv");
     VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     si.magFilter=si.minFilter=VK_FILTER_LINEAR;
     si.mipmapMode=VK_SAMPLER_MIPMAP_MODE_LINEAR;
@@ -251,9 +273,10 @@ void Renderer::createCompute() {
     for(uint32_t i=0;i<8;++i) upload(i,names[i]);
     viewScatter=makeImage(skyWidth,skyRows*5,VK_FORMAT_R32G32B32A32_SFLOAT,VK_IMAGE_USAGE_STORAGE_BIT|VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT);
     viewTrans=makeImage(skyWidth,skyRows*5,VK_FORMAT_R32G32B32A32_SFLOAT,VK_IMAGE_USAGE_STORAGE_BIT|VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+    cityCloud=makeImage(2048,1024,VK_FORMAT_R32G32B32A32_SFLOAT,VK_IMAGE_USAGE_STORAGE_BIT|VK_IMAGE_USAGE_SAMPLED_BIT);
     cameraState=staging(560,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     environmentState=staging(16,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-    begin();transition(viewScatter.handle,undef,general);transition(viewTrans.handle,undef,general);
+    begin();transition(viewScatter.handle,undef,general);transition(viewTrans.handle,undef,general);transition(cityCloud.handle,undef,general);
     VkClearColorValue zero{};VkImageSubresourceRange rangeClear{color,0,1,0,1};
     vkCmdClearColorImage(cmd,viewScatter.handle,general,&zero,1,&rangeClear);
     vkCmdClearColorImage(cmd,viewTrans.handle,general,&zero,1,&rangeClear);
@@ -284,23 +307,24 @@ bool Renderer::target(uint32_t w,uint32_t h) {
     transition(hdr.handle,undef,general);
     transition(sdr.handle,undef,general);transition(bloomDown.handle,undef,general);transition(bloomUp.handle,undef,general);
     submit();
-    VkDescriptorImageInfo views[21]={{nullptr,hdr.view,general},{nullptr,sdr.view,general}};
+    VkDescriptorImageInfo views[23]={{nullptr,hdr.view,general},{nullptr,sdr.view,general}};
     views[8]={nullptr,viewScatter.view,general};views[9]={nullptr,viewTrans.view,general};
     views[10]={clamp,viewScatter.view,general};views[11]={clamp,viewTrans.view,general};
     views[12]={wrap,textures[6].view,sampled};views[13]={wrap,textures[7].view,sampled};
     views[15]={clamp,hdr.view,general};views[16]={nullptr,bloomDown.view,general};views[17]={nullptr,bloomUp.view,general};
     views[18]={clamp,bloomDown.view,general};views[19]={clamp,bloomUp.view,general};
+    views[21]={nullptr,cityCloud.view,general};views[22]={wrap,cityCloud.view,general};
     VkDescriptorBufferInfo cameraInfo{cameraState.handle,0,560};
     VkDescriptorBufferInfo envInfo{environmentState.handle,0,16};
-    VkWriteDescriptorSet writes[21]{};
-    for(uint32_t i=0;i<21;i++) {
+    VkWriteDescriptorSet writes[23]{};
+    for(uint32_t i=0;i<23;i++) {
         if(i>=2 && i<8) views[i]={i<4?wrap:clamp,textures[i-2].view,sampled};
         auto& write=writes[i]; write.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         write.dstSet=desc; write.dstBinding=i; write.descriptorCount=1;
-        write.descriptorType=(i==14||i==20)?VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:(i<2 || i==8 || i==9 || i==16 || i==17)?VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        write.descriptorType=(i==14||i==20)?VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:(i<2 || i==8 || i==9 || i==16 || i==17 || i==21)?VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         if(i==14)write.pBufferInfo=&cameraInfo;else if(i==20)write.pBufferInfo=&envInfo;else write.pImageInfo=&views[i];
     }
-    vkUpdateDescriptorSets(device,21,writes,0,nullptr);
+    vkUpdateDescriptorSets(device,23,writes,0,nullptr);
     if(ui) preview=ImGui_ImplVulkan_AddTexture(clamp,sdr.view,general);
     return true;
 }
@@ -329,6 +353,12 @@ void Renderer::createWindow(uint32_t w,uint32_t h) {
     if(captureOK) sw.imageUsage|=VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     sw.preTransform=caps.currentTransform; sw.compositeAlpha=VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
     sw.presentMode=VK_PRESENT_MODE_FIFO_KHR; sw.clipped=true;
+    if(asynchronousPresent){
+        uint32_t modesCount=0;VK(vkGetPhysicalDeviceSurfacePresentModesKHR(gpu,surface,&modesCount,nullptr));
+        std::vector<VkPresentModeKHR> modes(modesCount);VK(vkGetPhysicalDeviceSurfacePresentModesKHR(gpu,surface,&modesCount,modes.data()));
+        if(std::find(modes.begin(),modes.end(),VK_PRESENT_MODE_IMMEDIATE_KHR)!=modes.end())sw.presentMode=VK_PRESENT_MODE_IMMEDIATE_KHR;
+        else if(std::find(modes.begin(),modes.end(),VK_PRESENT_MODE_MAILBOX_KHR)!=modes.end())sw.presentMode=VK_PRESENT_MODE_MAILBOX_KHR;
+    }
     VK(vkCreateSwapchainKHR(device,&sw,nullptr,&chain));
     if(!renderPass) {
         VkAttachmentDescription att{};
@@ -484,6 +514,13 @@ void Renderer::render(const Frame& f,glm::vec4 display,bool refresh,const fs::pa
     begin();
     vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,layout,0,1,&desc,0,nullptr);
     if(refresh && !offline) {
+        if((f.quality.x&8)!=0&&!cityCloudValid){
+            vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipelines[8]);
+            vkCmdPushConstants(cmd,layout,VK_SHADER_STAGE_COMPUTE_BIT,0,FRAME_PUSH_BYTES,&f);
+            vkCmdDispatch(cmd,2048/8,1024/8,1);
+            transition(cityCloud.handle,general,general);
+            cityCloudValid=true;
+        }
         const bool domainChanged=!skyValid||glm::vec3(skyFrame.eye)!=glm::vec3(f.eye)||glm::vec3(skyFrame.sun)!=glm::vec3(f.sun)||skyFrame.quality!=f.quality||skyFrame.pass!=f.pass||(skyFrame.eye.w<0.0f)!=(f.eye.w<0.0f);
         const float aspect=float(width)/float(height);
         const bool viewChanged=glm::vec3(skyFrame.forward)!=glm::vec3(f.forward)||glm::vec3(skyFrame.right)!=glm::vec3(f.right)||glm::vec3(skyFrame.up)!=glm::vec3(f.up)||skyFrame.eye.w!=f.eye.w||aspect!=skyAspect;
@@ -650,6 +687,21 @@ void Renderer::save(const fs::path& path,bool linear) {
     }
     vkUnmapMemory(device,b.mem); release(b);
 }
+void Renderer::readWallpaper(std::vector<uint32_t>& bgra){
+    const VkDeviceSize bytes=VkDeviceSize(width)*height*4;
+    if(wallpaperReadbackBytes!=bytes){release(wallpaperReadback);wallpaperReadback=staging(bytes,VK_BUFFER_USAGE_TRANSFER_DST_BIT,true);wallpaperReadbackBytes=bytes;}
+    begin();transition(sdr.handle,general,srcLayout);
+    VkBufferImageCopy area{};area.imageSubresource={color,0,0,1};area.imageExtent={width,height,1};
+    vkCmdCopyImageToBuffer(cmd,sdr.handle,srcLayout,wallpaperReadback.handle,1,&area);
+    transition(sdr.handle,srcLayout,general);submit();
+    bgra.resize(size_t(width)*height);
+    void* p=nullptr;VK(vkMapMemory(device,wallpaperReadback.mem,0,bytes,0,&p));
+    std::memcpy(bgra.data(),p,size_t(bytes));
+    vkUnmapMemory(device,wallpaperReadback.mem);
+    // Convert in cached host RAM rather than issuing millions of independent
+    // CPU loads from possibly uncached GPU-visible memory.
+    for(auto& v:bgra)v=0xff000000u|(v&0x0000ff00u)|((v&0xffu)<<16)|((v>>16)&0xffu);
+}
 Renderer::~Renderer() {
     if(device) {
         vkDeviceWaitIdle(device);
@@ -663,8 +715,9 @@ Renderer::~Renderer() {
         vkDestroyDescriptorPool(device,descPool,nullptr);
         vkDestroyDescriptorSetLayout(device,setLayout,nullptr);
         vkDestroySampler(device,wrap,nullptr); vkDestroySampler(device,clamp,nullptr);
-        release(viewScatter);release(viewTrans);release(cameraState);release(environmentState);
+        release(viewScatter);release(viewTrans);release(cityCloud);release(cameraState);release(environmentState);release(wallpaperReadback);
         for(auto& t:textures) release(t);
+        release(liveCloud);
         vkDestroyFence(device,fence,nullptr);
         vkDestroyCommandPool(device,commands,nullptr);
         vkDestroyDevice(device,nullptr);

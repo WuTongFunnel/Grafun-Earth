@@ -115,7 +115,50 @@ void flight() {
     for(int i=0;i<100;i++)c.move(0.1,0,0,0);
     checkFrame(c);
 }
+void inertialCamera() {
+    const double t0=1710936000., t1=t0+3600.;
+    const auto a=nav::skyBasis(t0), b=nav::skyBasis(t1);
+    for(int mode=0;mode<=3;++mode){
+        nav::Camera c;c.reset(110.,24.,3123.822);c.setFlightMode(mode);c.roll(.37);
+        if(mode==0)c.setOrthographic(true);
+        const auto position=a*c.position(), forward=a*c.forward(), up=a*c.up(), right=a*c.right();
+        const auto height=c.altitude(),lon=c.longitude();
+        c.rebaseInertial(t0,t1);checkFrame(c);
+        check(glm::distance(b*c.position(),position)<1e-8,"inertial position");
+        check(glm::distance(b*c.forward(),forward)<1e-12,"inertial heading");
+        check(glm::distance(b*c.up(),up)<1e-12,"inertial roll");
+        check(glm::distance(b*c.right(),right)<1e-12,"inertial right");
+        check(std::abs(c.altitude()-height)<1e-8,"inertial altitude");
+        check(std::abs((c.longitude()-lon)+15.041)<.002,"westward geographic camera");
+        c.rebaseInertial(t1,t0);check(glm::distance(a*c.position(),position)<1e-8,"reverse time");
+    }
+}
+void wallpaperSurface(){
+    nav::Camera c;c.reset(110,24,3123.822);c.setOrthographic(true);
+    const auto origin=glm::normalize(c.position());c.setSurfaceView(true);
+    check(c.surfaceView()&&!c.freeFlight&&!c.orthographic(),"surface perspective only");
+    check(std::abs(c.altitude()-0.1)<1e-10,"surface default altitude");
+    c.drag({500,400},{900,290},{1600,900});
+    checkFrame(c);
+    check(glm::distance(glm::normalize(c.position()),origin)<1e-12,"surface drag fixes position");
+    check(std::abs(glm::dot(c.right(),origin))<1e-12,"surface horizon is level");
+    const auto p=c.position(),f=c.forward();
+    c.roll(1.0);c.move(0.1,1,1,1);c.rebaseInertial(1710936000.,1710939600.);
+    check(glm::distance(c.position(),p)<1e-12&&glm::distance(c.forward(),f)<1e-12,"no surface roll or flight");
+    c.scroll(2,{800,450},{1600,900});
+    check(c.altitude()<0.1&&glm::distance(glm::normalize(c.position()),origin)<1e-12,"surface scroll changes altitude only");
+    c.look(nav::sunDirection(1710936000.));checkFrame(c);
+    check(std::abs(glm::dot(c.right(),origin))<1e-12,"looking at sun remains level");
+    c.setSurfaceLocation(30,90);c.drag({0,0},{500,500},{1600,900});checkFrame(c);
+    c.setSurfaceView(false);check(!c.surfaceView()&&c.orthographic()&&std::abs(c.altitude()-3123.822)<1e-9,"map projection and height restored");
+}
 void astronomy() {
+    const double utcSolar=1798761600.0;const auto solar=nav::sunDirection(utcSolar);
+    const double subsolar=glm::degrees(std::atan2(solar.x,solar.z));
+    check(nav::localSolarSeconds(subsolar,utcSolar)==43200,"local solar noon");
+    check(nav::localSolarSeconds(subsolar+90,utcSolar)==64800,"local solar evening");
+    check(nav::localSolarSeconds(subsolar-90,utcSolar)==21600,"local solar morning");
+    check(nav::localSolarSeconds(subsolar+180,utcSolar)==0,"local solar midnight");
     const auto lat = [](double t) { return glm::degrees(std::asin(nav::sunDirection(t).y)); };
     const auto lon = [](double t) {
         const glm::dvec3 sun = nav::sunDirection(t);
@@ -162,5 +205,7 @@ int main() {
     orthographic();
     flight();
     astronomy();
+    inertialCamera();
+    wallpaperSurface();
     std::cout << "Orbit, free flight and solar/sidereal checks passed.\n";
 }

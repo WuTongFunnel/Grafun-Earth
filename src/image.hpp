@@ -12,5 +12,6 @@ struct Pixels {
 };
 
 Pixels loadTexture(const std::filesystem::path& path);
+Pixels loadCloudMap(const std::filesystem::path& path);
 void savePNG(const std::filesystem::path& path, uint32_t width, uint32_t height, const uint8_t* rgba);
 void saveHDR(const std::filesystem::path& path, uint32_t width, uint32_t height, const float* rgba);

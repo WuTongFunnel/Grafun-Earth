@@ -1,0 +1,14 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define REALTIME
+#include "common.glsl"
+#include "realtime.glsl"
+layout(binding=21,rgba32f) uniform writeonly image2D cityCloudImage;
+void main(){
+    ivec2 p=ivec2(gl_GlobalInvocationID.xy),sz=imageSize(cityCloudImage);
+    if(any(greaterThanEqual(p,sz)))return;
+    vec2 uv=(vec2(p)+0.5)/vec2(sz);
+    float lon=(uv.x-0.5)*2.0*PI,lat=(0.5-uv.y)*PI;
+    vec3 n=vec3(sin(lon)*cos(lat),sin(lat),cos(lon)*cos(lat));
+    imageStore(cityCloudImage,p,vec4(rtCityCloudIrradiance(n,GF_CLOUD_SHEET_HEIGHT_KM,32),1));
+}

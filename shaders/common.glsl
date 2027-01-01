@@ -11,6 +11,7 @@ layout(binding=10) uniform sampler2D viewScatterLUT;
 layout(binding=11) uniform sampler2D viewTransLUT;
 layout(binding=12) uniform sampler2D cloudMap;
 layout(binding=13) uniform sampler2D moonMap;
+layout(binding=22) uniform sampler2D cityCloudLUT;
 #endif
 
 const float PI=3.141592653589793, R=6371.0, ATM=6471.0, SUN_ANGLE=0.00465;

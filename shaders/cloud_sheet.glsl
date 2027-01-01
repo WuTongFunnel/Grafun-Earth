@@ -17,6 +17,14 @@ vec4 gfCloudSheetRGBA(vec3 normal,vec3 rd,float distanceKm) {
     if(moonLight>0.0&&moonIrradiance>0.0)
         direct+=moonIrradiance*moonLight*rtSolarTransmission(moonLight,h);
     vec3 rgb=vec3(0.88)*(direct+ambient);
+    if((pc.quality.x&8)!=0&&alpha>0.0){
+        // Global Earth-fixed full-night irradiance; local twilight modulation
+        // avoids rebuilding the cache whenever the time or camera changes.
+        vec2 cityUV=vec2(0.5+longitude(normal)/(2.0*PI),0.5-asin(clamp(normal.y,-1.0,1.0))/PI);
+        vec3 E=textureLod(cityCloudLUT,cityUV,0.0).rgb;
+        // Half of the intercepted diffuse energy exits each side of the sheet.
+        rgb+=E*(0.88/(2.0*PI))*rtCityNightFactor(normal)*max(pc.forward.w,0.0);
+    }
     return vec4(rgb,alpha);
 }
 vec3 gfCompositeCloudSheet(vec3 background,vec3 ro,vec3 rd,float maxDistance) {

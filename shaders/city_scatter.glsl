@@ -10,6 +10,31 @@ vec3 rtCityOpticalDepth(float mu,float h){
     vec4 tau=textureLod(transmittanceLUT,uv,0.0);
     return tau.rgb+tau.a+textureLod(ozoneLUT,uv,0.0).rgb;
 }
+// Sample the same visible ground cone for both atmosphere and cloud illumination.
+// The fully-night cloud cache applies local twilight at display time.
+vec3 rtCityCloudIrradiance(vec3 n,float h,int count){
+    float r=R+h,capCos=sqrt(h*(r+R))/r,omega=2.0*PI*(1.0-capCos);
+    vec3 a=normalize(cross(abs(n.y)<0.90?vec3(0,1,0):vec3(1,0,0),n)),b=cross(n,a);
+    vec3 sum=vec3(0);
+    for(int i=0;i<count;i++){
+        float cosine=mix(1.0,capCos,(float(i)+0.5)/float(count));
+        float si=sqrt(max(0.0,1.0-cosine*cosine)),phi=float(i)*2.399963229728653;
+        vec3 wi=normalize(-cosine*n+si*(cos(phi)*a+sin(phi)*b));
+        float d=r*cosine,disc=max(0.0,d*d-h*(r+R));
+        float t=h*(r+R)/max(d+sqrt(disc),1e-6);
+        vec3 groundN=normalize(n*r+t*wi);
+        float muG=max(dot(groundN,-wi),0.0);
+        float arc=t*sqrt(omega/float(count))/sqrt(max(muG,0.025));
+        float texelAngle=2.0*PI*R/float(textureSize(earthMap,0).x);
+        float lod=max(0.0,log2(max(arc/texelAngle,1e-6)));
+        vec2 uv=vec2(0.25-longitude(groundN)/(2.0*PI),0.5+asin(clamp(groundN.y,-1.0,1.0))/PI);
+        float emission=textureLod(earthMap,uv,lod).a;
+        if(emission<=0.0)continue;
+        vec3 tauG=rtCityOpticalDepth(muG,0.0),tauP=rtCityOpticalDepth(cosine,h);
+        sum+=CITY_EMISSION*emission*exp(-max(tauG-tauP,vec3(0)))*cosine;
+    }
+    return sum*(omega/float(count));
+}
 vec3 rtCitySource(vec3 p,vec3 viewDir,vec3 betaR,float betaM){
     float r=max(length(p),R+0.001),h=r-R;
     vec3 n=normalize(p);p=n*r;
@@ -54,7 +79,19 @@ vec3 rtCitySource(vec3 p,vec3 viewDir,vec3 betaR,float betaM){
         float pr=3.0/(16.0*PI)*(1.0+c*c);
         float k=1.0+g*g-2.0*g*c;
         float pm=(1.0-g*g)/(4.0*PI*k*sqrt(k));
-        sum+=CITY_EMISSION*emission*incomingT*(betaR*pr+0.92*betaM*pm);
+        vec3 scattering=incomingT*(betaR*pr+0.92*betaM*pm);
+        if((pc.quality.x&4)!=0){
+            // Approximate this terrestrial emitter by a reversed parallel
+            // beam from the sky, using the existing unit solar multi LUT.
+            // wi points into the ground; -wi is the virtual sky source.
+            float mu=clamp(dot(n,-wi),0.0,1.0);
+            vec2 multiUV=vec2(0.5*mu+0.5,sqrt(clamp(h/(ATM-R),0.0,1.0)));
+            vec3 multi=max(textureLod(multiLUT,multiUV,0.0).rgb,vec3(0.0));
+            // The LUT already includes virtual sky-to-medium attenuation;
+            // retain the real ground-to-point attenuation only for direct.
+            scattering+=(betaR+0.92*betaM)*multi;
+        }
+        sum+=CITY_EMISSION*emission*scattering;
     }
     return sum*(omega/float(count));
 }

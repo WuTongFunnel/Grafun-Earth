@@ -152,6 +152,17 @@ Pixels loadTexture(const std::filesystem::path& file) {
     return result;
 }
 
+Pixels loadCloudMap(const std::filesystem::path& file) {
+    auto factory=imagingFactory(file);ComPtr<IWICBitmapDecoder> decoder;ComPtr<IWICBitmapFrameDecode> frame;ComPtr<IWICFormatConverter> gray;
+    check(factory->CreateDecoderFromFilename(file.c_str(),nullptr,GENERIC_READ,WICDecodeMetadataCacheOnDemand,&decoder),file);
+    check(decoder->GetFrame(0,&frame),file);Pixels result{};check(frame->GetSize(&result.width,&result.height),file);
+    if(result.width!=8192||result.height!=4096)throw std::runtime_error("Cloud map is not 8192x4096");
+    check(factory->CreateFormatConverter(&gray),file);
+    check(gray->Initialize(frame.Get(),GUID_WICPixelFormat8bppGray,WICBitmapDitherTypeNone,nullptr,0.0,WICBitmapPaletteTypeCustom),file);
+    result.bytes.resize(size_t(result.width)*result.height);
+    check(gray->CopyPixels(nullptr,result.width,UINT(result.bytes.size()),result.bytes.data()),file);
+    return result;
+}
 void savePNG(const std::filesystem::path& file, uint32_t w, uint32_t h, const uint8_t* rgba) {
     pixelCount(w, h);
     if (!rgba) throw std::runtime_error("Missing PNG pixels");

@@ -22,7 +22,16 @@ Grafun Earth 将 Minecraft 光影 Grafun 中的大气渲染独立出来，成为
 
 ![Simulated aurora over the nighttime Earth](screenshots/earth-aurora.png)
 
-**开始使用：** 下载 Releases 中的 `Grafun-Earth-Windows-v0.1.0.zip`，完整解压后启动 `GrafunEarth.exe`。需要 Windows x64 和支持 Vulkan 1.1 的显卡驱动。按 0 进入地图，1–3 切换自由漫游；WASD、R/F 移动，Q/E 滚转，F11 全屏，U 隐藏界面。
+**开始使用：** 下载 Releases 中的 `Grafun-Earth-Windows-v0.2.0.zip`，完整解压后启动 `GrafunEarth.exe`。需要 Windows x64 和支持 Vulkan 1.1 的显卡驱动。按 0 进入地图，1–3 切换自由漫游；WASD、R/F 移动，Q/E 滚转，F11 全屏，U 隐藏界面。
+
+### v0.2.0 Windows 桌面更新
+
+- 桌面动态壁纸：独立控制面板、地球拖动与缩放、地表视角、时区及城市当地时间、单实例、重启和退出。
+- 8K 准实时全球云图，30 分钟条件检查，启动先读缓存，提供历史云图回退。Contains modified EUMETSAT data.
+- 城市灯光照亮云层独立开关：2048×1024 全球辐照度缓存，考虑城市光大气透射；新增城市多次散射近似。
+- 30/60/180/无限帧率，固定相机地球自转模式。离线路径追踪仍为实验功能。
+
+[Windows v0.2.0 下载](https://github.com/WuTongFunnel/Grafun-Earth/releases/tag/v0.2.0) · 网页版暂不更新，仍可在 [v0.1.0](https://github.com/WuTongFunnel/Grafun-Earth/releases/tag/v0.1.0) 获取。
 
 ## Web 网页版
 
@@ -43,7 +52,7 @@ Grafun Earth 将 Minecraft 光影 Grafun 中的大气渲染独立出来，成为
 The repository includes desktop C++/GLSL and mobile WebGL 2 application sources. For a complete checkout including vendored build dependencies, download and extract the Grafun-Earth-Source-v0.1.0.zip release asset, or copy its vendor/ directory into a source checkout. Large textures and tables are distributed separately in the two Release archives to avoid GitHub's per-file limit.
 
 - Extract the Windows archive's `assets/` directory into the repository root's `assets/`.
-- Extract the Web archive's `assets/` directory into `web-mobile/assets/` to run the source version.
+- Extract the v0.1.0 Web archive's `assets/` directory into `web-mobile/assets/` to run the source version.
 - For the desktop build, install Visual Studio C++ Build Tools, CMake 3.26+ and a Vulkan SDK with `glslangValidator`.
 
 ```powershell
@@ -56,7 +65,7 @@ Run `bin/GrafunEarth.exe` or configure `GRAFUN_RUNTIME_DIR` to select another ou
 
 ## Data & limitations / 数据与限制
 
-This is an early development release focused on visual rendering, not navigation accuracy, scientific forecasting or real-time satellite imagery. Clouds are a historical satellite mosaic; the aurora is a procedural emission model. The globe currently has no true terrain elevation or street-level map. Place coverage varies by region. The desktop path tracer uses approximations and can be computationally expensive.
+This is an early development release focused on visual rendering, not navigation accuracy, scientific forecasting or scientific real-time satellite visualization. Desktop clouds can use a near-real-time 8K satellite cloud feed with cached/historical fallback; the aurora is a procedural emission model. The globe currently has no true terrain elevation or street-level map. Place coverage varies by region. The desktop path tracer uses approximations and can be computationally expensive.
 
 NASA Blue Marble / Black Marble, Natural Earth and GeoNames are credited in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Graphics in this README are actual renderer captures.
 

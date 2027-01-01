@@ -59,6 +59,13 @@ inline glm::dvec3 sunDirection(double utcUnixSeconds) {
 }
 
 
+// True local solar time from the exact Sun direction used by the renderer.
+inline int localSolarSeconds(double longitudeDeg,double utc){
+    const auto sun=sunDirection(utc);
+    const double subsolar=glm::degrees(std::atan2(sun.x,sun.z));
+    const double hour=glm::mod(12.0+(longitudeDeg-subsolar)/15.0,24.0);
+    return int(std::lround(hour*3600.0))%86400;
+}
 // Low-order lunar ephemeris in Earth-fixed km; main longitude, latitude and
 // distance terms. This is a visual approximation, not a precision ephemeris.
 inline glm::dvec3 moonPosition(double utc) {
@@ -90,6 +97,8 @@ class Camera {
     double height_ = 0.0;
     double orthoHalfHeightKm_=0.0;
     double pitch_ = 0.0;
+    bool surfaceView_=false;
+    double mapHeight_=12000.0,surfaceHeight_=0.1;
     // Orbit uses a geocentric frame. Flight uses independent Cartesian position
     // and a camera quaternion, with no constraint to the local tangent plane.
     glm::dvec3 flyPosition_{0.0},velocity_{0.0},airVelocity_{0.0};
@@ -167,7 +176,19 @@ public:
     double speed = 1.0;  // free movement multiplier
     bool freeFlight = false;
     bool orthographicMap=false;
-    bool orthographic() const {return orthographicMap&&!freeFlight;}
+    bool orthographic() const {return orthographicMap&&!freeFlight&&!surfaceView_;}
+    bool surfaceView() const{return surfaceView_;}
+    static constexpr double surfaceMaxHeightKm=100.0;
+    void setSurfaceView(bool enabled){
+        if(enabled==surfaceView_)return;
+        if(enabled){if(freeFlight)setFree(false);mapHeight_=height_;surfaceView_=true;pitch_=0.0;setAltitude(surfaceHeight_);stop();}
+        else {surfaceHeight_=height_;surfaceView_=false;pitch_=-glm::half_pi<double>();setAltitude(mapHeight_);stop();}
+    }
+    void setSurfaceLocation(double lonDeg,double latDeg){
+        if(!surfaceView_)return;
+        frame_=glm::angleAxis(glm::radians(lonDeg),glm::dvec3(0,1,0))*glm::angleAxis(-glm::radians(glm::clamp(latDeg,-90.0,90.0)),glm::dvec3(1,0,0));
+        pitch_=0.0;stop();
+    }
     double orthoHalfHeight() const {return orthoHalfHeightKm_>0.0?orthoHalfHeightKm_:std::sqrt(height_*(2.0*radiusKm+height_));}
     void setOrthoHalfHeight(double km){orthoHalfHeightKm_=glm::clamp(km,0.01,200000.0);}
     void setOrthographic(bool enabled){
@@ -178,17 +199,27 @@ public:
     Camera() { reset(); }
 
     void reset(double lonDeg = 110.0, double latDeg = 24.0, double altKm = 12000.0) {
-        freeFlight=false;pitch_=-glm::half_pi<double>();stop();
+        freeFlight=false;surfaceView_=false;pitch_=-glm::half_pi<double>();stop();
         frame_ = glm::angleAxis(glm::radians(lonDeg), glm::dvec3(0, 1, 0))
                * glm::angleAxis(-glm::radians(glm::clamp(latDeg, -90.0, 90.0)), glm::dvec3(1, 0, 0));
         setAltitude(altKm);
         speed=1.0;flightMode_=1;
     }
     int flightMode() const {return freeFlight?flightMode_:0;}
+    // Re-express the entire camera (and world-space flight velocity) in the
+    // Earth-fixed frame of the new epoch, preserving its J2000 pose.
+    void rebaseInertial(double oldUtc,double newUtc){
+        if(oldUtc==newUtc||surfaceView_)return;
+        const auto transform=glm::transpose(skyBasis(newUtc))*skyBasis(oldUtc);
+        const auto rotation=glm::normalize(glm::quat_cast(transform));
+        frame_=glm::normalize(rotation*frame_);
+        if(freeFlight){flyPosition_=transform*flyPosition_;flyRotate(rotation);velocity_=transform*velocity_;}
+    }
     double actualSpeed() const{return glm::length(velocity_);}
     double assignedSpeed() const{return glm::clamp(0.60*height_,0.003,25000.0)*speed;}
     void stop(){velocity_=glm::dvec3(0);airVelocity_=glm::dvec3(0);}
     void setFree(bool enabled) {
+        if(enabled&&surfaceView_)setSurfaceView(false);
         if(enabled==freeFlight)return;
         if(enabled){
             flyPosition_=position();
@@ -207,16 +238,23 @@ public:
         stop();
     }
     void setFlightMode(int mode){
-        if(mode==0){setFree(false);return;}
+        if(mode==0){setSurfaceView(false);setFree(false);return;}
         setFree(true);mode=glm::clamp(mode,1,3);
         if(mode!=flightMode_){stop();flightMode_=mode;}
     }
     void look(glm::dvec3 direction) {
         if(glm::dot(direction,direction)<1e-16)return;
+        if(surfaceView_){
+            const auto n=glm::normalize(position()),f=glm::normalize(direction);
+            auto tangent=f-n*glm::dot(f,n);
+            if(glm::dot(tangent,tangent)>1e-16){tangent=glm::normalize(tangent);frame_=glm::normalize(glm::quat_cast(glm::dmat3(glm::cross(tangent,n),tangent,n)));}
+            pitch_=glm::clamp(std::asin(glm::clamp(glm::dot(f,n),-1.0,1.0)),glm::radians(-89.0),glm::radians(89.0));return;
+        }
         setFree(true);orient(direction,glm::normalize(position()));
     }
     // End = level the horizon, preserving the horizontal heading and position.
     void level() {
+        if(surfaceView_){pitch_=0.0;return;}
         setFree(true);
         const auto n=glm::normalize(position());auto d=forward()-n*glm::dot(forward(),n);
         if(glm::dot(d,d)<1e-16)d=up()-n*glm::dot(up(),n);
@@ -226,12 +264,13 @@ public:
     // Remove roll only, preserving the viewing direction (even at the poles).
     void upright(){if(freeFlight)orient(forward(),glm::normalize(position()));}
     void roll(double angle){
-        if(angle==0.0)return;
+        if(angle==0.0||surfaceView_)return;
         if(freeFlight)flyRotate(glm::angleAxis(angle,forward()));
         else rotate(glm::angleAxis(-angle,glm::dvec3(0,0,1)));
     }
     void rectify(){
-        if(freeFlight)level();
+        if(surfaceView_)level();
+        else if(freeFlight)level();
         else {
             // The geographic north tangent is the map's canonical up.
             auto n=glm::normalize(position());
@@ -242,7 +281,8 @@ public:
         }
     }
     void setAltitude(double km) {
-        height_=glm::clamp(km,minHeightKm,maxHeightKm);
+        height_=glm::clamp(km,minHeightKm,surfaceView_?surfaceMaxHeightKm:maxHeightKm);
+        if(surfaceView_)surfaceHeight_=height_;
         if(freeFlight){flyPosition_=glm::normalize(flyPosition_)*(radiusKm+height_);stop();}
     }
     double altitude() const {return height_;}
@@ -265,6 +305,12 @@ public:
     void drag(glm::dvec2 prevPx, glm::dvec2 nowPx, glm::dvec2 viewportPx) {
         if (viewportPx.y <= 0.0 || prevPx == nowPx) return;
         const glm::dvec2 d = (nowPx - prevPx) / viewportPx.y;
+        if(surfaceView_){
+            const double sensitivity=2.0*glm::radians(fovY);
+            rotate(glm::angleAxis(-d.x*sensitivity,glm::dvec3(0,0,1)));
+            pitch_=glm::clamp(pitch_-d.y*sensitivity,glm::radians(-89.0),glm::radians(89.0));
+            return;
+        }
         if (freeFlight) {
             const double sensitivity = 2.0 * glm::radians(fovY);
             flyRotate(glm::angleAxis(-d.x*sensitivity,up()));
@@ -281,6 +327,7 @@ public:
 
     void scroll(double ticks, glm::dvec2 cursorPx, glm::dvec2 viewportPx) {
         if (ticks == 0.0 || viewportPx.y <= 0.0) return;
+        if(surfaceView_){setAltitude(height_*std::exp(-0.22*ticks));return;}
         if (freeFlight) {
             speed = glm::clamp(speed * std::exp(0.25 * ticks), 0.025, 32.0);
             return;
@@ -301,7 +348,7 @@ public:
     // In the map view keep the previous anchored spherical navigation.
     // In flight, W/S follows camera forward, R/F follows camera up.
     void move(double dtSec,double strafe,double advance,double rise,double boost=1.0){
-        if(dtSec<=0.0)return;
+        if(dtSec<=0.0||surfaceView_)return;
         double dt=glm::min(dtSec,0.1);
         glm::dvec3 keys(strafe,advance,rise);
         keys/=glm::max(1.0,glm::length(keys));
